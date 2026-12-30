@@ -1,0 +1,17 @@
+# Rust / Cargo build artifacts
+/target/
+**/target/
+
+# macOS debug symbols & Finder metadata
+*.dSYM/
+.DS_Store
+._*
+
+# Editor swap / backup files
+*.swp
+*.swo
+*~
+
+# Test & benchmark scratch outputs
+/tests/out/
+*.tmp

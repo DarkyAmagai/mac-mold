@@ -1,0 +1,11 @@
+[package]
+name = "mac-mold"
+version = "1.0.0"
+edition = "2021"
+description = "Fast native Mach-O arm64 linker for macOS"
+
+[[bin]]
+name = "mac-mold"
+path = "src/main.rs"
+
+[dependencies]
