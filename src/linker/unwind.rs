@@ -1,10 +1,12 @@
 //! Apple arm64 `__TEXT,__unwind_info` synthesis from `__LD,__compact_unwind`
 //! and `__TEXT,__eh_frame` FDE PC-relative relocation.
 
+use std::cmp::Reverse;
+
 use crate::hash::{FxHashMap, FxHashSet};
 
 use crate::input::{ObjectFile, Reloc};
-use crate::linker::layout::{GotTarget, Layout};
+use crate::linker::layout::{AtomPlacement, GotTarget, Layout};
 use crate::linker::resolve::{AtomSource, GlobalSymbol, ResolvedLink};
 use crate::macho::{
     read_u32_le, read_u64_le, write_u16_le, write_u32_le, ARM64_RELOC_ADDEND,
@@ -12,12 +14,23 @@ use crate::macho::{
 
 pub const UNWIND_SECTION_VERSION: u32 = 1;
 pub const UNWIND_SECOND_LEVEL_REGULAR: u32 = 2;
+pub const UNWIND_SECOND_LEVEL_COMPRESSED: u32 = 3;
 pub const UNWIND_ARM64_MODE_MASK: u32 = 0x0f00_0000;
 pub const UNWIND_ARM64_MODE_DWARF: u32 = 0x0300_0000;
 pub const UNWIND_HAS_LSDA: u32 = 0x4000_0000;
 pub const UNWIND_PERSONALITY_MASK: u32 = 0x3000_0000;
 pub const UNWIND_PERSONALITY_SHIFT: u32 = 28;
 
+/// Maximum global common encodings allowed by Apple Mach-O `__unwind_info` format (`0..=126`).
+const MAX_COMMON_ENCODINGS: usize = 127;
+/// Maximum page-local encodings in a compressed 2nd-level page.
+const MAX_PAGE_LOCAL_ENCODINGS: usize = 128;
+/// Maximum total encoding indices addressable by 8-bit `encodingIndex` (`common + local <= 255`).
+const MAX_TOTAL_ENCODING_INDICES: usize = 255;
+/// Maximum byte size of a 2nd-level page (4 KiB).
+const MAX_SECOND_LEVEL_PAGE_BYTES: usize = 4096;
+/// Maximum 24-bit function offset delta in a compressed 2nd-level page (`< 16 MiB`).
+const MAX_COMPRESSED_FUNC_DELTA: u32 = 0x00ff_ffff;
 /// Maximum entries in one 4096-byte `UNWIND_SECOND_LEVEL_REGULAR` page:
 /// 8-byte header + 511 * 8-byte entries = 4096 bytes.
 const MAX_REGULAR_ENTRIES_PER_PAGE: usize = 511;
@@ -42,6 +55,43 @@ pub struct UnwindPlan {
     pub personality_map: FxHashMap<GotTarget, u32>,
     /// Exact serialized byte size of `__TEXT,__unwind_info` (0 if no entries).
     pub section_size: u64,
+}
+
+impl UnwindPlan {
+    /// Compute the exact compressed `__TEXT,__unwind_info` section size once all `__TEXT,__text`
+    /// atom virtual addresses have been assigned.
+    pub fn finalize_compressed_size(
+        &mut self,
+        text_vmaddr: u64,
+        atom_placements: &[AtomPlacement],
+    ) {
+        if self.entries.is_empty() {
+            self.section_size = 0;
+            return;
+        }
+        let prepared = prepare_unwind_entries(self, text_vmaddr, atom_placements, None);
+        if prepared.is_empty() {
+            self.section_size = 0;
+            return;
+        }
+        let (common_encodings, common_map) = build_common_encodings(&prepared);
+        let pages = partition_unwind_pages(&prepared, common_encodings.len(), &common_map);
+        let num_lsdas = prepared.iter().filter(|e| e.lsda_offset.is_some()).count();
+
+        let header_size = 28usize;
+        let common_bytes = common_encodings.len() * 4;
+        let personality_bytes = self.personalities.len() * 4;
+        let first_level_bytes = (pages.len() + 1) * 12;
+        let lsda_bytes = num_lsdas * 8;
+        let second_level_bytes: usize = pages.iter().map(|p| p.byte_size()).sum();
+
+        self.section_size = (header_size
+            + common_bytes
+            + personality_bytes
+            + first_level_bytes
+            + lsda_bytes
+            + second_level_bytes) as u64;
+    }
 }
 
 /// Collect all live compact unwind entries from input `__LD,__compact_unwind` sections.
@@ -239,10 +289,231 @@ fn resolve_cu_got_target(
     }
 }
 
+#[derive(Clone, Copy)]
+struct FinalUnwindEntry {
+    func_offset: u32,
+    func_length: u32,
+    encoding: u32,
+    lsda_offset: Option<u32>,
+}
+
+enum SecondLevelPage {
+    Compressed {
+        start: usize,
+        local_encodings: Vec<u32>,
+        /// `(func_delta_24bit, enc_idx_8bit)` per entry in this page.
+        encoded_entries: Vec<u32>,
+    },
+    Regular {
+        start: usize,
+        end: usize,
+    },
+}
+
+impl SecondLevelPage {
+    fn start(&self) -> usize {
+        match *self {
+            Self::Compressed { start, .. } | Self::Regular { start, .. } => start,
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        match self {
+            Self::Compressed {
+                encoded_entries,
+                local_encodings,
+                ..
+            } => 12 + encoded_entries.len() * 4 + local_encodings.len() * 4,
+            Self::Regular { start, end } => 8 + (end - start) * 8,
+        }
+    }
+}
+
+fn prepare_unwind_entries(
+    plan: &UnwindPlan,
+    text_vmaddr: u64,
+    atom_placements: &[AtomPlacement],
+    eh_frame_fde_map: Option<&FxHashMap<u64, u32>>,
+) -> Vec<FinalUnwindEntry> {
+    let mut final_entries: Vec<FinalUnwindEntry> = Vec::with_capacity(plan.entries.len());
+    for e in &plan.entries {
+        let func_vmaddr = atom_placements[e.func_atom_idx].vmaddr + e.func_atom_offset;
+        let func_offset = func_vmaddr.wrapping_sub(text_vmaddr) as u32;
+
+        let mut encoding = e.encoding;
+        encoding &= !UNWIND_PERSONALITY_MASK;
+        if let Some(ref p_target) = e.personality {
+            if let Some(&idx_1based) = plan.personality_map.get(p_target) {
+                encoding |= (idx_1based & 0x3) << UNWIND_PERSONALITY_SHIFT;
+            }
+        }
+
+        let lsda_offset = e.lsda.map(|(atom_idx, off)| {
+            let lsda_vmaddr = atom_placements[atom_idx].vmaddr + off;
+            lsda_vmaddr.wrapping_sub(text_vmaddr) as u32
+        });
+        if lsda_offset.is_some() {
+            encoding |= UNWIND_HAS_LSDA;
+        } else {
+            encoding &= !UNWIND_HAS_LSDA;
+        }
+
+        if (encoding & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_DWARF {
+            if let Some(fde_map) = eh_frame_fde_map {
+                if let Some(&fde_off) = fde_map.get(&func_vmaddr) {
+                    encoding = (encoding & !0x00ff_ffff) | (fde_off & 0x00ff_ffff);
+                }
+            }
+        }
+
+        final_entries.push(FinalUnwindEntry {
+            func_offset,
+            func_length: e.func_length,
+            encoding,
+            lsda_offset,
+        });
+    }
+
+    final_entries.sort_by_key(|e| e.func_offset);
+    final_entries.dedup_by_key(|e| e.func_offset);
+
+    // Insert `encoding = 0` (no compact unwind info) gap sentinels whenever a function
+    // without compact unwind info (e.g. `-C panic=abort` Rust functions after ExtTSP
+    // reordering) sits between `entry[i].end` and `entry[i+1].start`. Without this,
+    // `libunwind` binary-searches the gap into `entry[i]` and applies the wrong
+    // function's unwind/DWARF encoding. Matches Apple `ld64` behavior.
+    let mut with_gaps: Vec<FinalUnwindEntry> = Vec::with_capacity(final_entries.len());
+    for i in 0..final_entries.len() {
+        let cur = final_entries[i];
+        with_gaps.push(cur);
+        if i + 1 < final_entries.len() && cur.encoding != 0 && cur.func_length > 0 {
+            let cur_end = cur.func_offset.saturating_add(cur.func_length);
+            let next_start = final_entries[i + 1].func_offset;
+            if cur_end < next_start {
+                with_gaps.push(FinalUnwindEntry {
+                    func_offset: cur_end,
+                    func_length: next_start - cur_end,
+                    encoding: 0,
+                    lsda_offset: None,
+                });
+            }
+        }
+    }
+    with_gaps
+}
+
+/// Frequency-ranked dictionary coding for global `commonEncodings` (up to 127 non-DWARF encodings,
+/// sorted by descending frequency with deterministic tie-breaking by encoding value).
+fn build_common_encodings(entries: &[FinalUnwindEntry]) -> (Vec<u32>, FxHashMap<u32, u8>) {
+    let mut freq: FxHashMap<u32, usize> = FxHashMap::default();
+    for e in entries {
+        if (e.encoding & UNWIND_ARM64_MODE_MASK) != UNWIND_ARM64_MODE_DWARF {
+            *freq.entry(e.encoding).or_insert(0) += 1;
+        }
+    }
+    let mut ranked: Vec<(u32, usize)> = freq.into_iter().collect();
+    ranked.sort_unstable_by_key(|&(enc, count)| (Reverse(count), enc));
+    ranked.truncate(MAX_COMMON_ENCODINGS);
+
+    let mut common: Vec<u32> = Vec::with_capacity(ranked.len());
+    let mut map: FxHashMap<u32, u8> =
+        FxHashMap::with_capacity_and_hasher(ranked.len(), Default::default());
+    for (idx, (enc, _)) in ranked.into_iter().enumerate() {
+        map.insert(enc, idx as u8);
+        common.push(enc);
+    }
+    (common, map)
+}
+
+/// Partition sorted `entries` into 4 KiB 2nd-level pages, emitting `UNWIND_SECOND_LEVEL_COMPRESSED`
+/// (4-byte entries) whenever the page fits within 24-bit offset delta and `<= 128` local encodings,
+/// falling back cleanly to `UNWIND_SECOND_LEVEL_REGULAR` (8-byte entries) otherwise.
+fn partition_unwind_pages(
+    entries: &[FinalUnwindEntry],
+    common_count: usize,
+    common_map: &FxHashMap<u32, u8>,
+) -> Vec<SecondLevelPage> {
+    let mut pages = Vec::new();
+    let mut cursor = 0usize;
+    let max_local = MAX_PAGE_LOCAL_ENCODINGS.min(MAX_TOTAL_ENCODING_INDICES - common_count);
+
+    while cursor < entries.len() {
+        let first_off = entries[cursor].func_offset;
+        let mut local_encodings: Vec<u32> = Vec::new();
+        let mut local_map: FxHashMap<u32, u8> = FxHashMap::default();
+        let mut encoded_entries: Vec<u32> = Vec::new();
+
+        let mut end = cursor;
+        while end < entries.len() {
+            let e = &entries[end];
+            let delta = e.func_offset.wrapping_sub(first_off);
+            if delta > MAX_COMPRESSED_FUNC_DELTA {
+                break;
+            }
+
+            let is_dwarf = (e.encoding & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_DWARF;
+            let enc_idx_opt: Option<(u8, bool)> = if !is_dwarf {
+                if let Some(&idx) = common_map.get(&e.encoding) {
+                    Some((idx, false))
+                } else if let Some(&idx) = local_map.get(&e.encoding) {
+                    Some((idx, false))
+                } else if local_encodings.len() < max_local {
+                    Some(((common_count + local_encodings.len()) as u8, true))
+                } else {
+                    None
+                }
+            } else if local_encodings.len() < max_local {
+                // DWARF encodings carry per-function FDE offsets: reserve a dedicated local slot
+                // so `finalize_compressed_size` and `build_unwind_info_bytes` match byte-for-byte.
+                Some(((common_count + local_encodings.len()) as u8, true))
+            } else {
+                None
+            };
+
+            let Some((enc_idx, needs_new_local)) = enc_idx_opt else {
+                break;
+            };
+            let next_local_len = local_encodings.len() + usize::from(needs_new_local);
+            let next_page_bytes = 12 + (encoded_entries.len() + 1) * 4 + next_local_len * 4;
+            if next_page_bytes > MAX_SECOND_LEVEL_PAGE_BYTES {
+                break;
+            }
+
+            if needs_new_local {
+                if !is_dwarf {
+                    local_map.insert(e.encoding, enc_idx);
+                }
+                local_encodings.push(e.encoding);
+            }
+            encoded_entries.push((delta & 0x00ff_ffff) | ((enc_idx as u32) << 24));
+            end += 1;
+        }
+
+        if end > cursor {
+            pages.push(SecondLevelPage::Compressed {
+                start: cursor,
+                local_encodings,
+                encoded_entries,
+            });
+            cursor = end;
+        } else {
+            // Fallback to `UNWIND_SECOND_LEVEL_REGULAR` (8-byte entries).
+            let reg_end = (cursor + MAX_REGULAR_ENTRIES_PER_PAGE).min(entries.len());
+            pages.push(SecondLevelPage::Regular {
+                start: cursor,
+                end: reg_end,
+            });
+            cursor = reg_end;
+        }
+    }
+
+    pages
+}
+
 /// Serialize `__TEXT,__unwind_info` once all final function/LSDA/GOT/eh_frame addresses are known.
 ///
-/// `eh_frame_fde_map`: optional map from `func_vmaddr` -> byte offset of its FDE in `__TEXT,__eh_frame`
-/// (used when an entry has `UNWIND_ARM64_MODE_DWARF`).
+/// Uses frequency-ranked `commonEncodings` + `UNWIND_SECOND_LEVEL_COMPRESSED` (4-byte entries)
+/// with clean fallback to `UNWIND_SECOND_LEVEL_REGULAR`.
 pub fn build_unwind_info_bytes(
     plan: &UnwindPlan,
     layout: &Layout,
@@ -253,62 +524,15 @@ pub fn build_unwind_info_bytes(
     }
 
     let text_vmaddr = layout.text_vmaddr();
-
-    struct FinalEntry {
-        func_offset: u32,
-        func_length: u32,
-        encoding: u32,
-        lsda_offset: Option<u32>,
-    }
-
-    let mut final_entries: Vec<FinalEntry> = Vec::with_capacity(plan.entries.len());
-    for e in &plan.entries {
-        let func_vmaddr = layout.atom_placements[e.func_atom_idx].vmaddr + e.func_atom_offset;
-        let func_offset = func_vmaddr.wrapping_sub(text_vmaddr) as u32;
-
-        let mut encoding = e.encoding;
-
-        // Patch personality index (bits 28..29) if present.
-        encoding &= !UNWIND_PERSONALITY_MASK;
-        if let Some(ref p_target) = e.personality {
-            if let Some(&idx_1based) = plan.personality_map.get(p_target) {
-                encoding |= (idx_1based & 0x3) << UNWIND_PERSONALITY_SHIFT;
-            }
-        }
-
-        // Patch LSDA flag if present.
-        let lsda_offset = e.lsda.map(|(atom_idx, off)| {
-            let lsda_vmaddr = layout.atom_placements[atom_idx].vmaddr + off;
-            lsda_vmaddr.wrapping_sub(text_vmaddr) as u32
-        });
-        if lsda_offset.is_some() {
-            encoding |= UNWIND_HAS_LSDA;
-        } else {
-            encoding &= !UNWIND_HAS_LSDA;
-        }
-
-        // If encoding is UNWIND_ARM64_MODE_DWARF, patch the 24-bit FDE offset in __eh_frame.
-        if (encoding & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_DWARF {
-            if let Some(&fde_off) = eh_frame_fde_map.get(&func_vmaddr) {
-                encoding = (encoding & !0x00ff_ffff) | (fde_off & 0x00ff_ffff);
-            }
-        }
-
-        final_entries.push(FinalEntry {
-            func_offset,
-            func_length: e.func_length,
-            encoding,
-            lsda_offset,
-        });
-    }
-
-    // Sort by functionOffset and deduplicate identical functionOffsets.
-    final_entries.sort_by_key(|e| e.func_offset);
-    final_entries.dedup_by_key(|e| e.func_offset);
-
+    let final_entries =
+        prepare_unwind_entries(plan, text_vmaddr, &layout.atom_placements, Some(eh_frame_fde_map));
     if final_entries.is_empty() {
         return Vec::new();
     }
+
+    let (common_encodings, common_map) = build_common_encodings(&final_entries);
+    let pages = partition_unwind_pages(&final_entries, common_encodings.len(), &common_map);
+    let num_pages = pages.len();
 
     // Build personality offsets (offset from __TEXT.vmaddr to each personality's GOT slot).
     let mut personality_offsets: Vec<u32> = Vec::with_capacity(plan.personalities.len());
@@ -328,13 +552,9 @@ pub fn build_unwind_info_bytes(
         }
     }
 
-    // Partition entries into 2nd-level regular pages (max 511 entries per page).
-    let pages: Vec<&[FinalEntry]> = final_entries.chunks(MAX_REGULAR_ENTRIES_PER_PAGE).collect();
-    let num_pages = pages.len();
-
     let header_size = 28usize;
-    let common_off = header_size; // 0 entries
-    let personality_off = common_off;
+    let common_off = header_size;
+    let personality_off = common_off + common_encodings.len() * 4;
     let index_off = personality_off + personality_offsets.len() * 4;
     let lsda_off = index_off + (num_pages + 1) * 12;
     let second_level_start = lsda_off + lsda_entries.len() * 8;
@@ -344,57 +564,84 @@ pub fn build_unwind_info_bytes(
     // 1. Header (28 bytes)
     write_u32_le(&mut out, UNWIND_SECTION_VERSION);
     write_u32_le(&mut out, common_off as u32);
-    write_u32_le(&mut out, 0); // commonEncodingsArrayCount
+    write_u32_le(&mut out, common_encodings.len() as u32);
     write_u32_le(&mut out, personality_off as u32);
     write_u32_le(&mut out, personality_offsets.len() as u32);
     write_u32_le(&mut out, index_off as u32);
     write_u32_le(&mut out, (num_pages + 1) as u32);
 
-    // 2. Personality array
+    // 2. Common encodings dictionary (frequency-ranked, deterministic)
+    for &enc in &common_encodings {
+        write_u32_le(&mut out, enc);
+    }
+
+    // 3. Personality array
     for &p_off in &personality_offsets {
         write_u32_le(&mut out, p_off);
     }
 
-    // 3. First-level index array (one per page + 1 sentinel)
+    // 4. First-level index array (one per page + 1 sentinel)
     let mut cur_page_off = second_level_start;
     let mut lsda_cursor = 0usize;
     for page in &pages {
-        let first_func_off = page[0].func_offset;
+        let first_func_off = final_entries[page.start()].func_offset;
         while lsda_cursor < lsda_entries.len() && lsda_entries[lsda_cursor].0 < first_func_off {
             lsda_cursor += 1;
         }
         write_u32_le(&mut out, first_func_off);
         write_u32_le(&mut out, cur_page_off as u32);
         write_u32_le(&mut out, (lsda_off + lsda_cursor * 8) as u32);
-        cur_page_off += 8 + page.len() * 8;
+        cur_page_off += page.byte_size();
     }
 
     // Sentinel entry
     let last = final_entries.last().unwrap();
     let end_func_off = last.func_offset.saturating_add(last.func_length.max(1));
     write_u32_le(&mut out, end_func_off);
-    write_u32_le(&mut out, 0); // no 2nd-level page
+    write_u32_le(&mut out, 0);
     write_u32_le(&mut out, (lsda_off + lsda_entries.len() * 8) as u32);
 
-    // 4. LSDA index array
+    // 5. LSDA index array
     for &(f_off, l_off) in &lsda_entries {
         write_u32_le(&mut out, f_off);
         write_u32_le(&mut out, l_off);
     }
 
-    // 5. Second-level regular pages
+    // 6. Second-level pages (compressed or regular)
     debug_assert_eq!(out.len(), second_level_start);
     for page in &pages {
-        write_u32_le(&mut out, UNWIND_SECOND_LEVEL_REGULAR);
-        write_u16_le(&mut out, 8); // entryPageOffset
-        write_u16_le(&mut out, page.len() as u16);
-        for entry in *page {
-            write_u32_le(&mut out, entry.func_offset);
-            write_u32_le(&mut out, entry.encoding);
+        match page {
+            SecondLevelPage::Compressed {
+                local_encodings,
+                encoded_entries,
+                ..
+            } => {
+                let entry_page_off = 12u16;
+                let enc_page_off = (12 + encoded_entries.len() * 4) as u16;
+                write_u32_le(&mut out, UNWIND_SECOND_LEVEL_COMPRESSED);
+                write_u16_le(&mut out, entry_page_off);
+                write_u16_le(&mut out, encoded_entries.len() as u16);
+                write_u16_le(&mut out, enc_page_off);
+                write_u16_le(&mut out, local_encodings.len() as u16);
+                for &word in encoded_entries {
+                    write_u32_le(&mut out, word);
+                }
+                for &enc in local_encodings {
+                    write_u32_le(&mut out, enc);
+                }
+            }
+            SecondLevelPage::Regular { start, end } => {
+                write_u32_le(&mut out, UNWIND_SECOND_LEVEL_REGULAR);
+                write_u16_le(&mut out, 8);
+                write_u16_le(&mut out, (end - start) as u16);
+                for entry in &final_entries[*start..*end] {
+                    write_u32_le(&mut out, entry.func_offset);
+                    write_u32_le(&mut out, entry.encoding);
+                }
+            }
         }
     }
 
-    // Pad to exact planned section size if deduplication shrank it slightly.
     if out.len() < plan.section_size as usize {
         out.resize(plan.section_size as usize, 0);
     }
@@ -443,11 +690,12 @@ pub fn relocate_eh_frame(
 
         // Track byte offsets inside this atom that were already relocated by Mach-O relocs
         // (e.g. ThinLTO emits explicit ARM64_RELOC_SUBTRACTOR + UNSIGNED pairs in __eh_frame).
-        let relocated_offsets: Option<FxHashSet<u32>> = if atom.relocs.is_empty() {
+        let atom_relocs = resolved.atom_relocs(atom);
+        let relocated_offsets: Option<FxHashSet<u32>> = if atom_relocs.is_empty() {
             None
         } else {
-            let mut s = FxHashSet::with_capacity_and_hasher(atom.relocs.len(), Default::default());
-            for r in &atom.relocs {
+            let mut s = FxHashSet::with_capacity_and_hasher(atom_relocs.len(), Default::default());
+            for r in atom_relocs {
                 s.insert(r.offset);
             }
             Some(s)

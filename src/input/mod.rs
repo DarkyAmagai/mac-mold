@@ -494,8 +494,18 @@ pub fn load_input_files_parallel(paths: &[PathBuf]) -> Result<Vec<InputFile>> {
     load_input_files_parallel_with_threads(paths, env_thread_cap())
 }
 
+/// Build an LPT (Longest Processing Time first, Graham's theorem) dispatch order
+/// sorting indices `0..weights.len()` by descending estimated weight.
+/// Ties are broken by original index for deterministic scheduling.
+pub(crate) fn lpt_order(weights: &[u64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+    order
+}
+
 /// Load and parse multiple input files in parallel with an explicit thread cap,
-/// preserving the exact input order.
+/// using Graham's LPT (Longest Processing Time first) work-stealing to eliminate
+/// stragglers while preserving the exact input order.
 pub fn load_input_files_parallel_with_threads(
     paths: &[PathBuf],
     max_threads: usize,
@@ -506,6 +516,13 @@ pub fn load_input_files_parallel_with_threads(
         return paths.iter().map(|p| load_input_file(p)).collect();
     }
 
+    // LPT scheduling: dispatch largest files first so no heavy .a/.o/.tbd becomes a tail straggler.
+    let weights: Vec<u64> = paths
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    let order = lpt_order(&weights);
+    let order_ref = &order;
     let next = AtomicUsize::new(0);
 
     let mut worker_results: Vec<Result<Vec<(usize, InputFile)>>> = Vec::with_capacity(threads);
@@ -516,10 +533,11 @@ pub fn load_input_files_parallel_with_threads(
             handles.push(scope.spawn(|| {
                 let mut local = Vec::new();
                 loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= n {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    if slot >= n {
                         break;
                     }
+                    let idx = order_ref[slot];
                     let file = load_input_file(&paths[idx])?;
                     local.push((idx, file));
                 }

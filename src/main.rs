@@ -35,6 +35,7 @@ fn main() -> ExitCode {
                -sectcreate <seg> <sect> <file>  Embed raw file as Mach-O section\n\
                -alias <old> <new> / -alias_list Symbol aliasing\n\
                -order_file <file> / -map <file> Section ordering / link map output\n\
+               --icf=none|safe|all              Identical Code Folding (default: none)\n\
                --threads <N>                    Cap worker threads (or MAC_MOLD_THREADS)\n\
                --perf                           Print per-phase timing (or MAC_MOLD_PERF=1)\n\
                -v / --version / -h / --help     Version and usage information",

@@ -142,7 +142,22 @@ atos -o app.dSYM/Contents/Resources/DWARF/app -l 0x100000000 <address>
 |---|---|---|---|
 | Phase timing | `--perf` | `MAC_MOLD_PERF=1` | Print per-phase timings (`resolve`, `layout`, `emit+reloc`, `linkedit`, `codesign+uuid`, `write`) to `stderr` |
 | Worker cap | `--threads <N>` | `MAC_MOLD_THREADS=<N>` | Cap parallel worker threads across input loading, atom splitting, relocation, `__LINKEDIT`, and SHA-256 hashing |
+| Identical Code Folding | `--icf=safe` / `--icf=all` | — | Hopcroft partition-refinement ICF to deduplicate identical functions (`safe` preserves address-taken functions; `all` folds all identical functions) |
 | Bypass TBD cache | — | `MAC_MOLD_NO_TBD_CACHE=1` | Disable the `/tmp/mac-mold-tbd-cache/` binary `.tbd` cache and parse SDK `.tbd` files fresh |
+
+### Built-In Algorithmic & Mathematical Optimizations
+
+Every optimization in `mac-mold` is **100% byte-for-byte deterministic** across thread counts (`--threads 1`, `2`, `4`, ...):
+
+- **Sharded Parallel Symbol Resolution**: Partitions external symbol ingestion into 16 hash-sharded buckets resolved in parallel with zero lock contention and deterministic `(obj_idx, sym_idx)` precedence.
+- **Blocked Cache-Line Bloom Filter + CHD Minimal Perfect Hash (`MMTBDC04`)**: Zero-alloc `mmap`-backed `.tbdcache` with a 64-byte split-block Bloom filter in front of a CHD minimal perfect hash table (1 L1 cache hit rejects negative dylib lookups).
+- **LPT Parallel Work Scheduling**: Longest-Processing-Time scheduling for input loading, atom splitting, and parallel section/relocation emission.
+- **ExtTSP Call-Graph Clustering**: Optimizes `__TEXT,__text` function layout for Apple Silicon's 16 KiB iTLB pages and 64 B L1i cache lines (while strictly respecting `-order_file`).
+- **Hopcroft Identical Code Folding (`--icf=safe` / `--icf=all`)**: Iterative partition refinement folding identical functions safely.
+- **String & Literal Deduplication + Alignment Bin Packing**: Suffix-merged `__cstring` pools, exact bit-vector deduplication of `__literal4`/`__literal8`/`__literal16` (disabled by `-no_deduplicate`), and alignment-aware bin packing to minimize inter-atom padding.
+- **Frequency-Ranked Compressed `__unwind_info`**: Dictionary-codes the top 127 compact unwind encodings into `commonEncodings` and emits 4-byte `UNWIND_SECOND_LEVEL_COMPRESSED` entries (~50% smaller `__unwind_info`).
+- **MSD Radix Sort + Prefix-Sum `strtab`**: 256-bucket MSD radix sort for symbol/export tables and exact-size single-allocation string table emission.
+- **Single-Pass ARMv8 Crypto (`sha2`) Codesign + Deterministic `LC_UUID`**: Hashes 4 KB pages once in hardware for both `LC_CODE_SIGNATURE` and `LC_UUID`.
 
 ### Verified Benchmarks (macOS 26.7.3 `arm64`, median of 5 runs)
 

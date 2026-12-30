@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use crate::cli::{LinkerConfig, OutputKind};
 use crate::error::{LinkerError, Result};
-use crate::hash::FxHashMap;
 use crate::input::Reloc;
 use crate::linker::arm64;
 use crate::linker::codesign;
@@ -170,6 +169,7 @@ fn write_output_inner(
                         GlobalSymbol::Dylib {
                             dylib_idx,
                             weak_def,
+                            import_name,
                             ..
                         } => {
                             let ordinal = resolved
@@ -184,7 +184,9 @@ fn write_output_inner(
                                 kind: FixupKind::Bind {
                                     lib_ordinal: ordinal,
                                     weak_import: *weak_def,
-                                    symbol_name: name.clone(),
+                                    symbol_name: import_name
+                                        .clone()
+                                        .unwrap_or_else(|| name.clone()),
                                     addend: 0,
                                 },
                             });
@@ -249,24 +251,73 @@ fn write_output_inner(
         })
         .collect();
 
-    // Sort global symbol names once and share across exports trie and symtab builders.
-    let mut global_names: Vec<&str> = resolved.globals.keys().map(|s| s.as_str()).collect();
-    global_names.sort_unstable();
+    let t_sort_start = Instant::now();
+    // Collect and sort `(name, &GlobalSymbol)` once via deterministic 256-bucket MSD Radix Sort
+    // and share across exports trie and symtab builders, eliminating 60,000+ redundant HashMap lookups.
+    let mut sorted_globals: Vec<(&str, &GlobalSymbol)> = resolved
+        .globals
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    msd_radix_sort_by_key(&mut sorted_globals, |&(name, _)| name.as_bytes(), max_threads);
+    let sort_ms = t_sort_start.elapsed().as_secs_f64() * 1000.0;
 
     let (chained, exports_trie, func_starts, (symtab_data, stubs_ind, got_ind)) =
         if max_threads <= 1 {
             let chained =
                 fixups::build_chained_fixups(layout.segments.len(), &seg_fixup_infos, &fixups);
-            let export_entries = collect_exports(config, resolved, &layout, &global_names);
+            let export_entries = collect_exports(config, resolved, &layout, &sorted_globals);
             let exports_trie = fixups::build_exports_trie(&export_entries);
             let func_starts = build_function_starts_payload(resolved, &layout);
-            let symtab_res = build_symtab(config, resolved, &layout, &global_names);
+            let symtab_res = build_symtab(config, resolved, &layout, &sorted_globals);
             (chained, exports_trie, func_starts, symtab_res)
+        } else if max_threads == 2 {
+            // Respect 2-thread cap: run symtab on main thread and exports+fixups+func_starts on 1 worker.
+            let layout_ref = &layout;
+            let fixups_ref = &fixups;
+            let seg_fixup_ref = &seg_fixup_infos;
+            let sorted_ref = &sorted_globals;
+            std::thread::scope(|scope| {
+                let h_other = scope.spawn(move || {
+                    let t_e = Instant::now();
+                    let export_entries = collect_exports(config, resolved, layout_ref, sorted_ref);
+                    let exports_trie = fixups::build_exports_trie(&export_entries);
+                    let e_ms = t_e.elapsed().as_secs_f64() * 1000.0;
+                    let t_c = Instant::now();
+                    let chained = fixups::build_chained_fixups(
+                        layout_ref.segments.len(),
+                        seg_fixup_ref,
+                        fixups_ref,
+                    );
+                    let c_ms = t_c.elapsed().as_secs_f64() * 1000.0;
+                    let t_f = Instant::now();
+                    let func_starts = build_function_starts_payload(resolved, layout_ref);
+                    let f_ms = t_f.elapsed().as_secs_f64() * 1000.0;
+                    if config.perf_stats {
+                        eprintln!(
+                            "[mac-mold perf]   linkedit-sub: sort={:.2}ms exports={:.2}ms chained={:.2}ms funcs={:.2}ms",
+                            sort_ms, e_ms, c_ms, f_ms
+                        );
+                    }
+                    (chained, exports_trie, func_starts)
+                });
+                let t_s = Instant::now();
+                let symtab_res = build_symtab(config, resolved, layout_ref, sorted_ref);
+                if config.perf_stats {
+                    eprintln!(
+                        "[mac-mold perf]   linkedit-symtab: {:.2}ms",
+                        t_s.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                let (chained, exports_trie, func_starts) =
+                    h_other.join().expect("linkedit worker thread panicked");
+                (chained, exports_trie, func_starts, symtab_res)
+            })
         } else {
             let layout_ref = &layout;
             let fixups_ref = &fixups;
             let seg_fixup_ref = &seg_fixup_infos;
-            let global_names_ref = &global_names;
+            let sorted_ref = &sorted_globals;
             std::thread::scope(|scope| {
                 let h_fixups = scope.spawn(move || {
                     fixups::build_chained_fixups(
@@ -276,13 +327,12 @@ fn write_output_inner(
                     )
                 });
                 let h_exports = scope.spawn(move || {
-                    let export_entries =
-                        collect_exports(config, resolved, layout_ref, global_names_ref);
+                    let export_entries = collect_exports(config, resolved, layout_ref, sorted_ref);
                     fixups::build_exports_trie(&export_entries)
                 });
                 let h_funcs =
                     scope.spawn(move || build_function_starts_payload(resolved, layout_ref));
-                let symtab_res = build_symtab(config, resolved, layout_ref, global_names_ref);
+                let symtab_res = build_symtab(config, resolved, layout_ref, sorted_ref);
                 (
                     h_fixups.join().expect("fixups thread panicked"),
                     h_exports.join().expect("exports thread panicked"),
@@ -537,12 +587,24 @@ fn emit_atoms_and_relocs(
     out: &mut [u8],
     max_threads: usize,
 ) -> Result<Vec<FixupEntry>> {
-    let mut live_atoms: Vec<usize> = resolved
-        .atoms
-        .iter()
-        .filter(|a| a.live && !a.is_zerofill && a.size > 0)
-        .map(|a| a.index)
-        .collect();
+    // Collect live non-zerofill atoms directly from `layout.segments -> sections -> atoms`,
+    // which are ALREADY in strictly ascending `file_offset` order (zero sorting!).
+    let mut live_atoms: Vec<usize> = Vec::with_capacity(resolved.atoms.len());
+    for seg in &layout.segments {
+        if seg.name == "__PAGEZERO" || seg.name == "__LINKEDIT" {
+            continue;
+        }
+        for sect in &seg.sections {
+            if sect.is_zerofill || sect.atom_indices.is_empty() {
+                continue;
+            }
+            for &atom_idx in &sect.atom_indices {
+                if resolved.atoms[atom_idx].size > 0 {
+                    live_atoms.push(atom_idx);
+                }
+            }
+        }
+    }
 
     if live_atoms.is_empty() {
         return Ok(Vec::new());
@@ -572,16 +634,37 @@ fn emit_atoms_and_relocs(
         return Ok(fixups);
     }
 
-    // Sort live atoms by file_offset so we can partition `out` into disjoint `&mut [u8]` slices
-    // via `split_at_mut` and patch directly in-place with ZERO per-atom heap allocations!
-    live_atoms.sort_unstable_by_key(|&idx| layout.atom_placements[idx].file_offset);
+    // Partition `out` into disjoint `&mut [u8]` slices via `split_at_mut` balanced by
+    // estimated atom work weight (`atom.size + atom.reloc_len * 48`), patching directly
+    // in-place with ZERO per-atom heap allocations.
+    let total_weight: u64 = live_atoms
+        .iter()
+        .map(|&a| {
+            let atom = &resolved.atoms[a];
+            atom.size.saturating_add((atom.reloc_len as u64) * 48).max(1)
+        })
+        .sum();
+    let target_per_thread = (total_weight / (num_threads as u64)).max(1);
+    let mut chunks: Vec<&[usize]> = Vec::with_capacity(num_threads);
+    let mut start_idx = 0usize;
+    let mut acc_weight = 0u64;
+    for (i, &a) in live_atoms.iter().enumerate() {
+        let atom = &resolved.atoms[a];
+        acc_weight += atom.size.saturating_add((atom.reloc_len as u64) * 48).max(1);
+        if chunks.len() + 1 < num_threads && acc_weight >= target_per_thread && i + 1 < live_atoms.len() {
+            chunks.push(&live_atoms[start_idx..=i]);
+            start_idx = i + 1;
+            acc_weight = 0;
+        }
+    }
+    if start_idx < live_atoms.len() {
+        chunks.push(&live_atoms[start_idx..]);
+    }
 
-    let chunk_size = live_atoms.len().div_ceil(num_threads);
-    let mut work_slices: Vec<(&[usize], usize, &mut [u8])> = Vec::with_capacity(num_threads);
+    let mut work_slices: Vec<(&[usize], usize, &mut [u8])> = Vec::with_capacity(chunks.len());
     let mut rem_out = out;
     let mut rem_base = 0usize;
 
-    let chunks: Vec<&[usize]> = live_atoms.chunks(chunk_size).collect();
     for (ci, chunk) in chunks.iter().enumerate() {
         if ci + 1 < chunks.len() {
             let next_start = layout.atom_placements[chunks[ci + 1][0]].file_offset as usize;
@@ -596,33 +679,40 @@ fn emit_atoms_and_relocs(
         }
     }
 
-    let mut results: Vec<Result<Vec<FixupEntry>>> = Vec::with_capacity(work_slices.len());
+    let process_slice = |chunk: &[usize],
+                         base_off: usize,
+                         slice: &mut [u8]|
+     -> Result<Vec<FixupEntry>> {
+        let mut local_fixups: Vec<FixupEntry> = Vec::new();
+        for &atom_idx in chunk {
+            let atom = &resolved.atoms[atom_idx];
+            let placement = layout.atom_placements[atom_idx];
+            let rel_start = (placement.file_offset as usize) - base_off;
+            let dst = &mut slice[rel_start..rel_start + atom.size as usize];
+            copy_atom_bytes(resolved, atom, dst);
+            apply_atom_relocs(
+                resolved,
+                layout,
+                atom,
+                placement.vmaddr,
+                placement.file_offset,
+                placement.output_seg_index,
+                dst,
+                &mut local_fixups,
+            )?;
+        }
+        Ok(local_fixups)
+    };
+
+    let last_slice = work_slices.pop();
+    let mut results: Vec<Result<Vec<FixupEntry>>> = Vec::with_capacity(work_slices.len() + 1);
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(work_slices.len());
         for (chunk, base_off, slice) in work_slices {
-            handles.push(scope.spawn(move || -> Result<Vec<FixupEntry>> {
-                let mut local_fixups: Vec<FixupEntry> = Vec::new();
-                for &atom_idx in chunk {
-                    let atom = &resolved.atoms[atom_idx];
-                    let placement = layout.atom_placements[atom_idx];
-                    let rel_start = (placement.file_offset as usize) - base_off;
-                    let dst = &mut slice[rel_start..rel_start + atom.size as usize];
-                    copy_atom_bytes(resolved, atom, dst);
-                    apply_atom_relocs(
-                        resolved,
-                        layout,
-                        atom,
-                        placement.vmaddr,
-                        placement.file_offset,
-                        placement.output_seg_index,
-                        dst,
-                        &mut local_fixups,
-                    )?;
-                }
-                Ok(local_fixups)
-            }));
+            handles.push(scope.spawn(move || process_slice(chunk, base_off, slice)));
         }
+        let last_res = last_slice.map(|(chunk, base_off, slice)| process_slice(chunk, base_off, slice));
         for h in handles {
             match h.join() {
                 Ok(res) => results.push(res),
@@ -630,6 +720,9 @@ fn emit_atoms_and_relocs(
                     "worker thread panicked while applying relocations".to_string(),
                 ))),
             }
+        }
+        if let Some(res) = last_res {
+            results.push(res);
         }
     });
 
@@ -674,6 +767,7 @@ enum RelocTarget<'a> {
         dylib_idx: usize,
         weak_import: bool,
         name: &'a str,
+        bind_name: &'a str,
     },
     DynamicLookup {
         weak_import: bool,
@@ -692,7 +786,8 @@ fn apply_atom_relocs(
     buf: &mut [u8],
     fixups: &mut Vec<FixupEntry>,
 ) -> Result<()> {
-    if atom.relocs.is_empty() {
+    let atom_relocs = resolved.atom_relocs(atom);
+    if atom_relocs.is_empty() {
         return Ok(());
     }
     let AtomSource::ObjectSection {
@@ -715,9 +810,55 @@ fn apply_atom_relocs(
 
     let mut ri = 0usize;
     let mut pending_addend: i64 = 0;
+    // 1-entry caches for consecutive ADRP+ADD/LDR (PAGE21+PAGEOFF12 / GOT_LOAD / TLVP_LOAD)
+    // pairs that reference the exact same external symbol index.
+    let mut last_extern_target: Option<(u32, RelocTarget<'_>)> = None;
+    let mut last_got_target: Option<(u32, (u64, &str))> = None;
 
-    while ri < atom.relocs.len() {
-        let reloc = atom.relocs[ri];
+    let mut resolve_cached = |reloc: &Reloc, addend: i64| -> Result<RelocTarget<'_>> {
+        if reloc.is_extern {
+            if let Some((cached_sym, cached_target)) = last_extern_target {
+                if cached_sym == reloc.symbol_or_section {
+                    return Ok(cached_target);
+                }
+            }
+            let t = resolve_reloc_target(
+                resolved,
+                layout,
+                obj_idx,
+                sect_idx,
+                sect_offset,
+                reloc,
+                addend,
+            )?;
+            last_extern_target = Some((reloc.symbol_or_section, t));
+            Ok(t)
+        } else {
+            resolve_reloc_target(
+                resolved,
+                layout,
+                obj_idx,
+                sect_idx,
+                sect_offset,
+                reloc,
+                addend,
+            )
+        }
+    };
+
+    let mut lookup_got_cached = |reloc: &Reloc| -> Result<(u64, &str)> {
+        if let Some((cached_sym, cached_got)) = last_got_target {
+            if cached_sym == reloc.symbol_or_section {
+                return Ok(cached_got);
+            }
+        }
+        let g = lookup_got_addr(resolved, layout, obj_idx, reloc)?;
+        last_got_target = Some((reloc.symbol_or_section, g));
+        Ok(g)
+    };
+
+    while ri < atom_relocs.len() {
+        let reloc = atom_relocs[ri];
         if reloc.kind == ARM64_RELOC_ADDEND {
             pending_addend = reloc.addend_24bit();
             ri += 1;
@@ -731,7 +872,7 @@ fn apply_atom_relocs(
 
         match reloc.kind {
             ARM64_RELOC_SUBTRACTOR => {
-                let next_reloc = atom.relocs.get(ri + 1).ok_or_else(|| {
+                let next_reloc = atom_relocs.get(ri + 1).ok_or_else(|| {
                     LinkerError::Internal(format!(
                         "dangling ARM64_RELOC_SUBTRACTOR in '{}'",
                         obj.display_name()
@@ -812,7 +953,8 @@ fn apply_atom_relocs(
                     RelocTarget::Dylib {
                         dylib_idx,
                         weak_import,
-                        name,
+                        bind_name,
+                        ..
                     } => {
                         let ordinal = resolved
                             .dylib_to_ordinal
@@ -827,7 +969,7 @@ fn apply_atom_relocs(
                                 kind: FixupKind::Bind {
                                     lib_ordinal: ordinal,
                                     weak_import,
-                                    symbol_name: name.to_string(),
+                                    symbol_name: bind_name.to_string(),
                                     addend: total_addend,
                                 },
                             });
@@ -915,15 +1057,7 @@ fn apply_atom_relocs(
             }
 
             ARM64_RELOC_PAGE21 => {
-                let target = resolve_reloc_target(
-                    resolved,
-                    layout,
-                    obj_idx,
-                    sect_idx,
-                    sect_offset,
-                    &reloc,
-                    addend,
-                )?;
+                let target = resolve_cached(&reloc, addend)?;
                 let (target_addr, sym_name) = match target {
                     RelocTarget::LocalAddress { vmaddr, name, .. } => {
                         let direct = vmaddr.wrapping_add(addend as u64);
@@ -957,15 +1091,7 @@ fn apply_atom_relocs(
             }
 
             ARM64_RELOC_PAGEOFF12 => {
-                let target = resolve_reloc_target(
-                    resolved,
-                    layout,
-                    obj_idx,
-                    sect_idx,
-                    sect_offset,
-                    &reloc,
-                    addend,
-                )?;
+                let target = resolve_cached(&reloc, addend)?;
                 let (target_addr, sym_name) = match target {
                     RelocTarget::LocalAddress { vmaddr, name, .. } => {
                         let direct = vmaddr.wrapping_add(addend as u64);
@@ -999,7 +1125,7 @@ fn apply_atom_relocs(
             }
 
             ARM64_RELOC_GOT_LOAD_PAGE21 => {
-                let (got_addr, sym_name) = lookup_got_addr(resolved, layout, obj_idx, &reloc)?;
+                let (got_addr, sym_name) = lookup_got_cached(&reloc)?;
                 let insn = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
                 let patched = arm64::patch_page21(insn, pc, got_addr, sym_name, "")
                     .map_err(|e| attach_file_name(e, obj))?;
@@ -1007,7 +1133,7 @@ fn apply_atom_relocs(
             }
 
             ARM64_RELOC_GOT_LOAD_PAGEOFF12 => {
-                let (got_addr, sym_name) = lookup_got_addr(resolved, layout, obj_idx, &reloc)?;
+                let (got_addr, sym_name) = lookup_got_cached(&reloc)?;
                 let insn = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
                 let patched = arm64::patch_pageoff12(insn, got_addr, sym_name, "")
                     .map_err(|e| attach_file_name(e, obj))?;
@@ -1042,15 +1168,7 @@ fn apply_atom_relocs(
             }
 
             ARM64_RELOC_TLVP_LOAD_PAGE21 => {
-                let target = resolve_reloc_target(
-                    resolved,
-                    layout,
-                    obj_idx,
-                    sect_idx,
-                    sect_offset,
-                    &reloc,
-                    addend,
-                )?;
+                let target = resolve_cached(&reloc, addend)?;
                 let (addr, sym_name) = match target {
                     RelocTarget::LocalAddress { vmaddr, name, .. } => (vmaddr, name),
                     RelocTarget::Dylib { name, .. } | RelocTarget::DynamicLookup { name, .. } => {
@@ -1073,15 +1191,7 @@ fn apply_atom_relocs(
             }
 
             ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => {
-                let target = resolve_reloc_target(
-                    resolved,
-                    layout,
-                    obj_idx,
-                    sect_idx,
-                    sect_offset,
-                    &reloc,
-                    addend,
-                )?;
+                let target = resolve_cached(&reloc, addend)?;
                 let (addr, relax_to_add, sym_name) = match target {
                     RelocTarget::LocalAddress { vmaddr, name, .. } => (vmaddr, true, name),
                     RelocTarget::Dylib { name, .. } | RelocTarget::DynamicLookup { name, .. } => {
@@ -1195,11 +1305,13 @@ fn resolve_reloc_target<'a>(
                 GlobalSymbol::Dylib {
                     dylib_idx,
                     weak_def,
+                    import_name,
                     ..
                 } => RelocTarget::Dylib {
                     dylib_idx: *dylib_idx,
                     weak_import: *weak_def || sym.is_weak_ref(),
                     name: &sym.name,
+                    bind_name: import_name.as_deref().unwrap_or(&sym.name),
                 },
                 GlobalSymbol::DynamicLookup { weak_ref } => RelocTarget::DynamicLookup {
                     weak_import: *weak_ref || sym.is_weak_ref(),
@@ -1411,24 +1523,27 @@ fn collect_exports<'a>(
     config: &LinkerConfig,
     resolved: &'a ResolvedLink,
     layout: &Layout,
-    sorted_global_names: &[&'a str],
+    sorted_globals: &[(&'a str, &'a GlobalSymbol)],
 ) -> Vec<ExportEntry<'a>> {
     let text_vmaddr = layout.text_vmaddr();
-    let mut entries = Vec::with_capacity(sorted_global_names.len() + 1);
+    let mut entries = Vec::with_capacity(sorted_globals.len() + 1);
+    let mut need_mh_header = config.output_kind == OutputKind::Executable;
 
-    if config.output_kind == OutputKind::Executable {
-        entries.push(ExportEntry {
-            name: "__mh_execute_header",
-            address: 0,
-            flags: EXPORT_SYMBOL_FLAGS_KIND_REGULAR,
-        });
-    }
-
-    for &name in sorted_global_names {
-        if resolved.unexported_symbols.contains(name) {
+    for &(name, gsym) in sorted_globals {
+        if need_mh_header && name >= "__mh_execute_header" {
+            entries.push(ExportEntry {
+                name: "__mh_execute_header",
+                address: 0,
+                flags: EXPORT_SYMBOL_FLAGS_KIND_REGULAR,
+            });
+            need_mh_header = false;
+            if name == "__mh_execute_header" {
+                continue;
+            }
+        }
+        if !resolved.unexported_symbols.is_empty() && resolved.unexported_symbols.contains(name) {
             continue;
         }
-        let gsym = &resolved.globals[name];
         let should_export = match &resolved.explicit_exports {
             Some(set) => set.contains(name),
             None => match gsym {
@@ -1497,12 +1612,20 @@ fn collect_exports<'a>(
         }
     }
 
+    if need_mh_header {
+        entries.push(ExportEntry {
+            name: "__mh_execute_header",
+            address: 0,
+            flags: EXPORT_SYMBOL_FLAGS_KIND_REGULAR,
+        });
+    }
+
     entries
 }
 
 fn build_function_starts_payload(resolved: &ResolvedLink, layout: &Layout) -> Vec<u8> {
     let text_vmaddr = layout.text_vmaddr();
-    let mut offsets = Vec::new();
+    let mut offsets = Vec::with_capacity(resolved.globals.len() / 2 + 64);
     for gsym in resolved.globals.values() {
         if let GlobalSymbol::Defined {
             atom_idx,
@@ -1553,31 +1676,63 @@ struct SymtabBuild {
     dysym: DysymtabCommand,
 }
 
+struct PrefixSumStrtab<'a> {
+    entries: Vec<std::borrow::Cow<'a, str>>,
+    cursor: u32,
+}
+
+impl<'a> PrefixSumStrtab<'a> {
+    fn with_capacity(est_entries: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(est_entries),
+            cursor: 1, // byte 0 is always the empty string ""
+        }
+    }
+
+    #[inline]
+    fn push_borrowed(&mut self, s: &'a str) -> u32 {
+        let off = self.cursor;
+        self.cursor += (s.len() + 1) as u32;
+        self.entries.push(std::borrow::Cow::Borrowed(s));
+        off
+    }
+
+    #[inline]
+    fn push_owned(&mut self, s: &str) -> u32 {
+        let off = self.cursor;
+        self.cursor += (s.len() + 1) as u32;
+        self.entries.push(std::borrow::Cow::Owned(s.to_owned()));
+        off
+    }
+
+    /// Materialize the exact 8-byte-aligned `strtab` buffer with a single allocation and zero reallocs.
+    fn finish(self) -> Vec<u8> {
+        let aligned_len = align_up_usize(self.cursor as usize, 8);
+        let mut buf = Vec::with_capacity(aligned_len);
+        buf.push(0);
+        for s in &self.entries {
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(0);
+        }
+        buf.resize(aligned_len, 0);
+        buf
+    }
+}
+
 fn build_symtab(
     config: &LinkerConfig,
     resolved: &ResolvedLink,
     layout: &Layout,
-    sorted_global_names: &[&str],
+    sorted_globals: &[(&str, &GlobalSymbol)],
 ) -> (SymtabBuild, u32, u32) {
-    let mut strtab: Vec<u8> = Vec::with_capacity(resolved.globals.len() * 32 + 256);
-    strtab.push(0); // index 0 is empty string
-    let mut add_str = |s: &str| -> u32 {
-        let off = strtab.len() as u32;
-        strtab.extend_from_slice(s.as_bytes());
-        strtab.push(0);
-        off
-    };
-
+    let mut strtab_builder = PrefixSumStrtab::with_capacity(sorted_globals.len() + 128);
     let mut locals: Vec<Nlist64> = Vec::new();
-    let mut extdefs: Vec<Nlist64> = Vec::with_capacity(sorted_global_names.len());
-    let mut undefs: Vec<Nlist64> = Vec::new();
-    let mut sym_name_to_idx: FxHashMap<&str, u32> =
-        FxHashMap::with_capacity_and_hasher(sorted_global_names.len(), Default::default());
 
     // 0. Emit Apple STAB debug map (`N_OSO` / `N_BNSYM` / `N_FUN` / `N_ENSYM` / `N_GSYM` / `N_STSYM` / `N_SO`)
     //    for `dsymutil`, `lldb`, and `atos` unless `-S` (`strip_debug`) is set.
     if !config.strip_debug {
-        emit_debug_map_stabs(resolved, layout, &mut add_str, &mut locals);
+        let mut add_stab_str = |s: &str| strtab_builder.push_owned(s);
+        emit_debug_map_stabs(resolved, layout, &mut add_stab_str, &mut locals);
     }
 
     if !config.strip_local {
@@ -1601,7 +1756,7 @@ fn build_symtab(
                     continue;
                 }
                 let p = layout.atom_placements[atom_idx];
-                let n_strx = add_str(&sym.name);
+                let n_strx = strtab_builder.push_borrowed(&sym.name);
                 locals.push(Nlist64 {
                     n_strx,
                     n_type: N_SECT,
@@ -1613,11 +1768,11 @@ fn build_symtab(
         }
     }
 
-    let mut extdef_entries: Vec<(&str, Nlist64)> = Vec::with_capacity(sorted_global_names.len());
+    let mut extdef_entries: Vec<(&str, Nlist64)> = Vec::with_capacity(sorted_globals.len());
     let mut undef_entries: Vec<(&str, Nlist64)> = Vec::new();
 
-    for &name in sorted_global_names {
-        match &resolved.globals[name] {
+    for &(name, gsym) in sorted_globals {
+        match gsym {
             GlobalSymbol::Defined {
                 atom_idx,
                 atom_offset,
@@ -1634,7 +1789,7 @@ fn build_symtab(
                     n_type |= N_PEXT;
                 }
                 let n_desc = if *weak { N_WEAK_DEF } else { 0 };
-                let n_strx = add_str(name);
+                let n_strx = strtab_builder.push_borrowed(name);
                 let nl = Nlist64 {
                     n_strx,
                     n_type,
@@ -1653,7 +1808,7 @@ fn build_symtab(
                     continue;
                 }
                 let p = layout.atom_placements[*atom_idx];
-                let n_strx = add_str(name);
+                let n_strx = strtab_builder.push_borrowed(name);
                 extdef_entries.push((
                     name,
                     Nlist64 {
@@ -1670,7 +1825,7 @@ fn build_symtab(
                 weak,
                 private_extern,
             } => {
-                let n_strx = add_str(name);
+                let n_strx = strtab_builder.push_borrowed(name);
                 let mut n_type = N_ABS | N_EXT;
                 if *private_extern {
                     n_type |= N_PEXT;
@@ -1698,7 +1853,7 @@ fn build_symtab(
                     .get(dylib_idx)
                     .copied()
                     .unwrap_or(1);
-                let n_strx = add_str(name);
+                let n_strx = strtab_builder.push_borrowed(name);
                 let mut nl = Nlist64 {
                     n_strx,
                     n_type: N_UNDF | N_EXT,
@@ -1710,7 +1865,7 @@ fn build_symtab(
                 undef_entries.push((name, nl));
             }
             GlobalSymbol::DynamicLookup { weak_ref } => {
-                let n_strx = add_str(name);
+                let n_strx = strtab_builder.push_borrowed(name);
                 let mut nl = Nlist64 {
                     n_strx,
                     n_type: N_UNDF | N_EXT,
@@ -1732,32 +1887,28 @@ fn build_symtab(
     let iundefsym = iextdefsym + nextdefsym;
     let nundefsym = undef_entries.len() as u32;
 
-    for (i, (name, nl)) in extdef_entries.into_iter().enumerate() {
-        sym_name_to_idx.insert(name, iextdefsym + i as u32);
-        extdefs.push(nl);
-    }
-    for (i, (name, nl)) in undef_entries.into_iter().enumerate() {
-        sym_name_to_idx.insert(name, iundefsym + i as u32);
-        undefs.push(nl);
-    }
+    // Both `undef_entries` and `extdef_entries` are already sorted by symbol name:
+    // use O(log N) binary search for indirect symbols instead of building a 30k-entry HashMap!
+    let lookup_sym_idx = |sym_name: &str| -> u32 {
+        if let Ok(i) = undef_entries.binary_search_by_key(&sym_name, |&(n, _)| n) {
+            iundefsym + i as u32
+        } else if let Ok(i) = extdef_entries.binary_search_by_key(&sym_name, |&(n, _)| n) {
+            iextdefsym + i as u32
+        } else {
+            INDIRECT_SYMBOL_LOCAL
+        }
+    };
 
     let mut indirect_syms: Vec<u32> =
         Vec::with_capacity(layout.stub_entries.len() + layout.got_entries.len());
     let stubs_indirect_start = indirect_syms.len() as u32;
     for stub in &layout.stub_entries {
-        let idx = sym_name_to_idx
-            .get(stub.symbol_name.as_str())
-            .copied()
-            .unwrap_or(INDIRECT_SYMBOL_LOCAL);
-        indirect_syms.push(idx);
+        indirect_syms.push(lookup_sym_idx(stub.symbol_name.as_str()));
     }
     let got_indirect_start = indirect_syms.len() as u32;
     for got in &layout.got_entries {
         let idx = match &got.target {
-            GotTarget::GlobalSymbol(name) => sym_name_to_idx
-                .get(name.as_str())
-                .copied()
-                .unwrap_or(INDIRECT_SYMBOL_LOCAL),
+            GotTarget::GlobalSymbol(name) => lookup_sym_idx(name.as_str()),
             GotTarget::LocalAtom { .. } => INDIRECT_SYMBOL_LOCAL,
         };
         indirect_syms.push(idx);
@@ -1765,7 +1916,13 @@ fn build_symtab(
 
     let nsyms = nlocalsym + nextdefsym + nundefsym;
     let mut symtab_bytes = Vec::with_capacity((nsyms as usize) * Nlist64::SIZE);
-    for nl in locals.iter().chain(extdefs.iter()).chain(undefs.iter()) {
+    for nl in &locals {
+        nl.write_to(&mut symtab_bytes);
+    }
+    for (_, nl) in &extdef_entries {
+        nl.write_to(&mut symtab_bytes);
+    }
+    for (_, nl) in &undef_entries {
         nl.write_to(&mut symtab_bytes);
     }
 
@@ -1776,8 +1933,7 @@ fn build_symtab(
     let aligned_indirect = align_up_usize(indirect_bytes.len(), 8);
     indirect_bytes.resize(aligned_indirect, 0);
 
-    let aligned_strtab = align_up_usize(strtab.len(), 8);
-    strtab.resize(aligned_strtab, 0);
+    let strtab = strtab_builder.finish();
 
     let mut dysym = DysymtabCommand::new();
     dysym.ilocalsym = ilocalsym;
@@ -2371,4 +2527,198 @@ fn compute_deterministic_uuid(data: &[u8], max_threads: usize) -> [u8; 16] {
     uuid[6] = (uuid[6] & 0x0f) | 0x50;
     uuid[8] = (uuid[8] & 0x3f) | 0x80;
     uuid
+}
+
+const MSD_RADIX_INSERTION_THRESHOLD: usize = 32;
+
+/// Deterministic in-place 256-bucket MSD Radix Sort (American Flag Sort) on `&[u8]` keys.
+///
+/// Guarantees exact lexicographical `Ord` equivalence with `slice.sort_unstable_by(...)`
+/// while beating comparison sort on 10k–50k+ symbols. Uses an explicit heap worklist
+/// (O(1) call-stack usage even on >10 KiB shared prefixes) and falls back to
+/// `sort_unstable_by` on buckets `<= 32`.
+pub(crate) fn msd_radix_sort_by_key<T, F>(slice: &mut [T], key: F, max_threads: usize)
+where
+    T: Send,
+    F: Fn(&T) -> &[u8] + Copy + Send + Sync,
+{
+    if slice.len() <= MSD_RADIX_INSERTION_THRESHOLD {
+        slice.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+        return;
+    }
+
+    // Partition top-level buckets at depth 0; optionally sort independent buckets in parallel.
+    let (starts, ends) = msd_partition_in_place(slice, key, 0);
+    if max_threads > 1 && slice.len() >= 8192 {
+        // Split `&mut [T]` into disjoint mutable bucket slices for zero-merge parallel sorting.
+        let mut buckets: Vec<&mut [T]> = Vec::new();
+        let mut rest = &mut *slice;
+        let mut offset = 0usize;
+        for b in 1..257 {
+            let s = starts[b];
+            let e = ends[b];
+            if e - s <= 1 {
+                continue;
+            }
+            let skip = s - offset;
+            let (_, after_skip) = rest.split_at_mut(skip);
+            let (bucket_slice, tail) = after_skip.split_at_mut(e - s);
+            buckets.push(bucket_slice);
+            rest = tail;
+            offset = e;
+        }
+        let num_workers = max_threads.min(buckets.len()).max(1);
+        if num_workers > 1 {
+            let chunk_len = buckets.len().div_ceil(num_workers);
+            std::thread::scope(|scope| {
+                for chunk in buckets.chunks_mut(chunk_len) {
+                    scope.spawn(move || {
+                        let mut worklist = Vec::with_capacity(64);
+                        for b_slice in chunk {
+                            msd_radix_sort_iter(b_slice, key, 1, &mut worklist);
+                        }
+                    });
+                }
+            });
+            return;
+        }
+    }
+
+    let mut worklist = Vec::with_capacity(64);
+    for b in 1..257 {
+        let s = starts[b];
+        let e = ends[b];
+        if e - s > 1 {
+            msd_radix_sort_iter(&mut slice[s..e], key, 1, &mut worklist);
+        }
+    }
+}
+
+/// Partition `slice` in-place into 257 buckets at byte `depth`:
+/// bucket `0` = keys with `len == depth` (ended), buckets `1..=256` = keys with `key[depth] == b - 1`.
+fn msd_partition_in_place<T, F>(slice: &mut [T], key: F, depth: usize) -> ([usize; 257], [usize; 257])
+where
+    F: Fn(&T) -> &[u8] + Copy,
+{
+    let mut counts = [0usize; 257];
+    for item in slice.iter() {
+        let k = key(item);
+        let b = if depth < k.len() { 1 + k[depth] as usize } else { 0 };
+        counts[b] += 1;
+    }
+
+    let mut starts = [0usize; 257];
+    let mut ends = [0usize; 257];
+    let mut acc = 0usize;
+    for b in 0..257 {
+        starts[b] = acc;
+        acc += counts[b];
+        ends[b] = acc;
+    }
+
+    let mut write_pos = starts;
+    for b in 0..257 {
+        while write_pos[b] < ends[b] {
+            let cur = write_pos[b];
+            let k = key(&slice[cur]);
+            let target_b = if depth < k.len() { 1 + k[depth] as usize } else { 0 };
+            if target_b == b {
+                write_pos[b] += 1;
+            } else {
+                let dst = write_pos[target_b];
+                slice.swap(cur, dst);
+                write_pos[target_b] += 1;
+            }
+        }
+    }
+
+    (starts, ends)
+}
+
+fn msd_radix_sort_iter<T, F>(
+    slice: &mut [T],
+    key: F,
+    start_depth: usize,
+    worklist: &mut Vec<(usize, usize, usize)>,
+) where
+    F: Fn(&T) -> &[u8] + Copy,
+{
+    worklist.clear();
+    worklist.push((0, slice.len(), start_depth));
+
+    while let Some((lo, hi, depth)) = worklist.pop() {
+        let sub = &mut slice[lo..hi];
+        if sub.len() <= MSD_RADIX_INSERTION_THRESHOLD {
+            sub.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+            continue;
+        }
+        let (starts, ends) = msd_partition_in_place(sub, key, depth);
+        // Bucket 0 holds keys that terminated at `depth` (all byte-identical).
+        for b in 1..257 {
+            let s = starts[b];
+            let e = ends[b];
+            if e - s > 1 {
+                worklist.push((lo + s, lo + e, depth + 1));
+            }
+        }
+    }
+}
+
+/// Deterministic 256-bucket MSD Radix Sort for string slices (`&str`).
+#[allow(dead_code)]
+pub(crate) fn msd_radix_sort_strs(slice: &mut [&str]) {
+    msd_radix_sort_by_key(slice, |s| s.as_bytes(), 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msd_radix_sort_matches_sort_unstable_edge_cases() {
+        let mut cases: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["_main".to_string()],
+            vec![
+                "".to_string(),
+                "_".to_string(),
+                "__".to_string(),
+                "_a".to_string(),
+                "_A".to_string(),
+                "_ab".to_string(),
+                "_a".to_string(),
+                "_aa".to_string(),
+            ],
+        ];
+
+        // Long shared prefixes (>256B) + mixed case + 5,000+ symbols.
+        let prefix = "_ZN4core3fmt9Formatter11debug_tuple".repeat(10); // >350 bytes
+        let mut big = Vec::with_capacity(5100);
+        for i in 0..5000u32 {
+            let h = i.wrapping_mul(2654435761);
+            let tag = if i % 3 == 0 {
+                format!("_sym_{:08x}_{}", h, i)
+            } else if i % 3 == 1 {
+                format!("_SYM_{:08X}_{}", h ^ 0x5555_aaaa, i)
+            } else {
+                format!("{}_{:04x}", prefix, h & 0xffff)
+            };
+            big.push(tag);
+        }
+        big.push(prefix.clone());
+        big.push(format!("{}A", prefix));
+        big.push(format!("{}a", prefix));
+        cases.push(big);
+
+        for owned in &cases {
+            let mut expected: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+            let mut actual_1 = expected.clone();
+            let mut actual_2 = expected.clone();
+            expected.sort_unstable();
+            msd_radix_sort_strs(&mut actual_1);
+            msd_radix_sort_by_key(&mut actual_2, |s| s.as_bytes(), 2);
+            assert_eq!(actual_1, expected);
+            assert_eq!(actual_2, expected);
+        }
+    }
 }

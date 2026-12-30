@@ -9,16 +9,21 @@ use std::collections::BTreeMap;
 use crate::cli::{LinkerConfig, OutputKind};
 use crate::hash::FxHashMap;
 use crate::linker::arm64::{OBJC_STUB_SIZE, STUB_SIZE, THUNK_SIZE};
+use crate::linker::opt::{
+    cluster_call_graph, fold_identical_code, merge_cstring_suffixes, merge_literal_pool,
+    pack_bucket_by_alignment,
+};
 use crate::linker::resolve::{AtomSource, GlobalSymbol, LinkerSymbolKind, ResolvedLink};
 use crate::linker::unwind::{collect_compact_unwind, UnwindPlan};
 use crate::macho::{
     align_up, ARM64_PAGE_SIZE, ARM64_RELOC_ADDEND, ARM64_RELOC_BRANCH26,
     ARM64_RELOC_GOT_LOAD_PAGE21, ARM64_RELOC_GOT_LOAD_PAGEOFF12, ARM64_RELOC_POINTER_TO_GOT,
     ARM64_RELOC_TLVP_LOAD_PAGE21, ARM64_RELOC_TLVP_LOAD_PAGEOFF12, PAGEZERO_SIZE, SG_READ_ONLY,
-    S_ATTR_NO_DEAD_STRIP, S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS, S_CSTRING_LITERALS,
-    S_LITERAL_POINTERS, S_NON_LAZY_SYMBOL_POINTERS, S_REGULAR, S_SYMBOL_STUBS,
-    S_THREAD_LOCAL_REGULAR, S_THREAD_LOCAL_VARIABLES, S_THREAD_LOCAL_ZEROFILL, VM_PROT_EXECUTE,
-    VM_PROT_NONE, VM_PROT_READ, VM_PROT_WRITE,
+    S_16BYTE_LITERALS, S_4BYTE_LITERALS, S_8BYTE_LITERALS, S_ATTR_NO_DEAD_STRIP,
+    S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS, S_CSTRING_LITERALS, S_LITERAL_POINTERS,
+    S_NON_LAZY_SYMBOL_POINTERS, S_REGULAR, S_SYMBOL_STUBS, S_THREAD_LOCAL_REGULAR,
+    S_THREAD_LOCAL_VARIABLES, S_THREAD_LOCAL_ZEROFILL, VM_PROT_EXECUTE, VM_PROT_NONE, VM_PROT_READ,
+    VM_PROT_WRITE,
 };
 
 /// What a `__DATA_CONST,__got` slot points to.
@@ -186,48 +191,57 @@ pub fn compute_layout(
     let mut stub_entries: Vec<StubEntry> = Vec::new();
     let mut stub_map: FxHashMap<String, usize> = FxHashMap::default();
 
-    let mut ensure_got = |target: GotTarget| -> usize {
-        match &target {
-            GotTarget::GlobalSymbol(name) => {
-                if let Some(&idx) = got_global_map.get(name.as_str()) {
-                    return idx;
-                }
-                let idx = got_entries.len();
-                got_global_map.insert(name.clone(), idx);
-                got_entries.push(GotEntry {
-                    index: idx,
-                    target,
-                    vmaddr: 0,
-                    file_offset: 0,
-                });
-                idx
-            }
-            GotTarget::LocalAtom { atom_idx, offset } => {
-                if let Some(&idx) = got_local_map.get(&(*atom_idx, *offset)) {
-                    return idx;
-                }
-                let idx = got_entries.len();
-                got_local_map.insert((*atom_idx, *offset), idx);
-                got_entries.push(GotEntry {
-                    index: idx,
-                    target,
-                    vmaddr: 0,
-                    file_offset: 0,
-                });
-                idx
-            }
+    #[inline]
+    fn ensure_got_global(
+        got_entries: &mut Vec<GotEntry>,
+        got_global_map: &mut FxHashMap<String, usize>,
+        name: &str,
+    ) -> usize {
+        if let Some(&idx) = got_global_map.get(name) {
+            return idx;
         }
-    };
+        let idx = got_entries.len();
+        let owned = name.to_string();
+        got_global_map.insert(owned.clone(), idx);
+        got_entries.push(GotEntry {
+            index: idx,
+            target: GotTarget::GlobalSymbol(owned),
+            vmaddr: 0,
+            file_offset: 0,
+        });
+        idx
+    }
+
+    #[inline]
+    fn ensure_got_local(
+        got_entries: &mut Vec<GotEntry>,
+        got_local_map: &mut FxHashMap<(usize, u64), usize>,
+        atom_idx: usize,
+        offset: u64,
+    ) -> usize {
+        if let Some(&idx) = got_local_map.get(&(atom_idx, offset)) {
+            return idx;
+        }
+        let idx = got_entries.len();
+        got_local_map.insert((atom_idx, offset), idx);
+        got_entries.push(GotEntry {
+            index: idx,
+            target: GotTarget::LocalAtom { atom_idx, offset },
+            vmaddr: 0,
+            file_offset: 0,
+        });
+        idx
+    }
 
     for atom in &resolved.atoms {
-        if !atom.live {
+        if !atom.live || atom.reloc_len == 0 {
             continue;
         }
         let AtomSource::ObjectSection { obj_idx, .. } = atom.source else {
             continue;
         };
         let obj = &resolved.objects[obj_idx];
-        for reloc in &atom.relocs {
+        for reloc in resolved.atom_relocs(atom) {
             if reloc.kind == ARM64_RELOC_ADDEND || !reloc.is_extern {
                 continue;
             }
@@ -243,7 +257,8 @@ pub fn compute_layout(
                                 | Some(GlobalSymbol::DynamicLookup { .. })
                         ) && !stub_map.contains_key(&sym.name)
                         {
-                            let got_idx = ensure_got(GotTarget::GlobalSymbol(sym.name.clone()));
+                            let got_idx =
+                                ensure_got_global(&mut got_entries, &mut got_global_map, &sym.name);
                             let stub_idx = stub_entries.len();
                             stub_entries.push(StubEntry {
                                 index: stub_idx,
@@ -260,17 +275,19 @@ pub fn compute_layout(
                 | ARM64_RELOC_GOT_LOAD_PAGEOFF12
                 | ARM64_RELOC_POINTER_TO_GOT => {
                     if sym.is_external() {
-                        ensure_got(GotTarget::GlobalSymbol(sym.name.clone()));
+                        ensure_got_global(&mut got_entries, &mut got_global_map, &sym.name);
                     } else if let Some(sect_idx) = sym.section_index() {
                         if let Some((target_atom, off)) = resolved.find_atom_for_section_offset(
                             obj_idx,
                             sect_idx,
                             sym.section_offset,
                         ) {
-                            ensure_got(GotTarget::LocalAtom {
-                                atom_idx: target_atom,
-                                offset: off,
-                            });
+                            ensure_got_local(
+                                &mut got_entries,
+                                &mut got_local_map,
+                                target_atom,
+                                off,
+                            );
                         }
                     }
                 }
@@ -282,7 +299,7 @@ pub fn compute_layout(
                                 | Some(GlobalSymbol::DynamicLookup { .. })
                         )
                     {
-                        ensure_got(GotTarget::GlobalSymbol(sym.name.clone()));
+                        ensure_got_global(&mut got_entries, &mut got_global_map, &sym.name);
                     }
                 }
                 _ => {}
@@ -291,9 +308,16 @@ pub fn compute_layout(
     }
 
     // 1b. Collect live `__LD,__compact_unwind` entries and reserve GOT slots for personalities.
-    let unwind_plan = collect_compact_unwind(resolved);
+    let mut unwind_plan = collect_compact_unwind(resolved);
     for p_target in &unwind_plan.personalities {
-        ensure_got(p_target.clone());
+        match p_target {
+            GotTarget::GlobalSymbol(name) => {
+                ensure_got_global(&mut got_entries, &mut got_global_map, name);
+            }
+            GotTarget::LocalAtom { atom_idx, offset } => {
+                ensure_got_local(&mut got_entries, &mut got_local_map, *atom_idx, *offset);
+            }
+        }
     }
 
     // 1c. Collect synthesized Objective-C `_objc_msgSend$<selector>` stubs.
@@ -310,7 +334,7 @@ pub fn compute_layout(
         objc_selectors.sort();
         objc_selectors.dedup();
         if !objc_selectors.is_empty() {
-            ensure_got(GotTarget::GlobalSymbol("_objc_msgSend".to_string()));
+            ensure_got_global(&mut got_entries, &mut got_global_map, "_objc_msgSend");
         }
     }
     let mut objc_stubs: Vec<ObjcStubEntry> = Vec::with_capacity(objc_selectors.len());
@@ -334,6 +358,7 @@ pub fn compute_layout(
     let mut bucket_map: FxHashMap<(&str, &str), usize> = FxHashMap::default();
     let mut bucket_vec: Vec<SectionBucket> = Vec::with_capacity(24);
     let mut has_tlv_descriptors = false;
+    let mut last_bucket: Option<(&str, &str, usize)> = None;
 
     for atom in &resolved.atoms {
         if !atom.live {
@@ -344,20 +369,27 @@ pub fn compute_layout(
             has_tlv_descriptors = true;
         }
 
-        let bucket_idx = if let Some(&idx) = bucket_map.get(&(out_seg, out_sect)) {
-            idx
-        } else {
-            let idx = bucket_vec.len();
-            bucket_map.insert((out_seg, out_sect), idx);
-            bucket_vec.push(SectionBucket {
-                segname: out_seg.to_string(),
-                sectname: out_sect.to_string(),
-                flags: atom.flags,
-                is_zerofill: atom.is_zerofill,
-                max_align: atom.align.max(1),
-                atom_indices: Vec::new(),
-            });
-            idx
+        let bucket_idx = match last_bucket {
+            Some((lseg, lsect, lidx)) if lseg == out_seg && lsect == out_sect => lidx,
+            _ => {
+                let idx = if let Some(&idx) = bucket_map.get(&(out_seg, out_sect)) {
+                    idx
+                } else {
+                    let idx = bucket_vec.len();
+                    bucket_map.insert((out_seg, out_sect), idx);
+                    bucket_vec.push(SectionBucket {
+                        segname: out_seg.to_string(),
+                        sectname: out_sect.to_string(),
+                        flags: atom.flags,
+                        is_zerofill: atom.is_zerofill,
+                        max_align: atom.align.max(1),
+                        atom_indices: Vec::new(),
+                    });
+                    idx
+                };
+                last_bucket = Some((out_seg, out_sect, idx));
+                idx
+            }
         };
 
         let bucket = &mut bucket_vec[bucket_idx];
@@ -377,6 +409,66 @@ pub fn compute_layout(
             {
                 bucket.atom_indices.sort_by_key(|&a| ranks[a]);
             }
+        }
+    }
+
+    // Mathematical layout optimizations (respecting `-order_file` and `-no_deduplicate`):
+    // - Model 5: Reverse-lexicographic suffix merging for `S_CSTRING_LITERALS` (`__cstring`).
+    // - Model 3: Identical Code Folding (ICF) via Hopcroft-style partition refinement.
+    // - Model 4: Call-Graph Clustering (C3 / HFSort) for `__TEXT,__text` iTLB locality.
+    // - Model 6: Alignment-based bin packing for order-independent data/const/bss buckets.
+    let mut cstring_merged: Vec<(usize, usize, u64)> = Vec::new();
+    let mut icf_folded: Vec<(usize, usize)> = Vec::new();
+    let order_ranks_slice = order_ranks.as_deref();
+
+    for bucket in &mut bucket_vec {
+        let stype = bucket.flags & 0xff;
+        if stype == S_CSTRING_LITERALS && bucket.sectname == "__cstring" {
+            let merged = merge_cstring_suffixes(
+                &mut bucket.atom_indices,
+                resolved,
+                order_ranks_slice,
+                config.no_deduplicate,
+            );
+            cstring_merged.extend(merged);
+        } else if matches!(stype, S_4BYTE_LITERALS | S_8BYTE_LITERALS | S_16BYTE_LITERALS) {
+            let width = match stype {
+                S_4BYTE_LITERALS => 4,
+                S_8BYTE_LITERALS => 8,
+                _ => 16,
+            };
+            let merged = merge_literal_pool(
+                &mut bucket.atom_indices,
+                width,
+                resolved,
+                order_ranks_slice,
+                config.no_deduplicate,
+            );
+            cstring_merged.extend(merged);
+        } else if bucket.segname == "__TEXT" && bucket.sectname == "__text" {
+            let folded = fold_identical_code(
+                &mut bucket.atom_indices,
+                resolved,
+                config,
+                &unwind_plan,
+                order_ranks_slice,
+            );
+            cluster_call_graph(
+                &mut bucket.atom_indices,
+                resolved,
+                config,
+                order_ranks_slice,
+                &folded,
+            );
+            icf_folded = folded;
+        } else {
+            pack_bucket_by_alignment(
+                &mut bucket.atom_indices,
+                &bucket.segname,
+                &bucket.sectname,
+                &resolved.atoms,
+                order_ranks_slice,
+            );
         }
     }
 
@@ -615,6 +707,21 @@ pub fn compute_layout(
         }
     }
 
+    // Propagate placements for ICF-folded `__text` atoms and suffix-merged `__cstring` atoms
+    // before branch-thunk synthesis so all references resolve to the canonical keeper address.
+    for &(folded_idx, keeper_idx) in &icf_folded {
+        atom_placements[folded_idx] = atom_placements[keeper_idx];
+    }
+    for &(folded_idx, keeper_idx, suffix_off) in &cstring_merged {
+        let kp = atom_placements[keeper_idx];
+        atom_placements[folded_idx] = AtomPlacement {
+            vmaddr: kp.vmaddr + suffix_off,
+            file_offset: kp.file_offset + suffix_off,
+            output_seg_index: kp.output_seg_index,
+            output_sect_ordinal: kp.output_sect_ordinal,
+        };
+    }
+
     // Synthesize ARM64 range-extension branch thunks (`__TEXT,__thunks`) for any internal
     // `ARM64_RELOC_BRANCH26` whose displacement exceeds `thunk_threshold` (default ~127 MiB,
     // overridable via `MAC_MOLD_THUNK_THRESHOLD` for testing).
@@ -635,7 +742,7 @@ pub fn compute_layout(
         let obj = &resolved.objects[obj_idx];
         let atom_va = atom_placements[atom.index].vmaddr;
         let mut pending_addend = 0i64;
-        for reloc in &atom.relocs {
+        for reloc in resolved.atom_relocs(atom) {
             if reloc.kind == ARM64_RELOC_ADDEND {
                 pending_addend = reloc.addend_24bit();
                 continue;
@@ -714,6 +821,8 @@ pub fn compute_layout(
     }
 
     // Synthesize `__TEXT,__unwind_info` if compact unwind entries exist.
+    // Finalize exact compressed section size now that all `__TEXT,__text` atom addresses are known!
+    unwind_plan.finalize_compressed_size(text_vmaddr, &atom_placements);
     let mut unwind_info_file_offset = None;
     if unwind_plan.section_size > 0 {
         text_cursor = align_up(text_cursor, 4);

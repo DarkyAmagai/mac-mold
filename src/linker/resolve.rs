@@ -2,9 +2,9 @@
 //! `MH_SUBSECTIONS_VIA_SYMBOLS` atom splitting, and `-dead_strip` reachability.
 
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::cli::{InputItem, LinkerConfig, OutputKind, UndefinedTreatment};
 use crate::error::{LinkerError, Result};
@@ -64,6 +64,8 @@ pub enum GlobalSymbol {
         dylib_idx: usize,
         weak_def: bool,
         is_tlv: bool,
+        /// Original symbol name to bind in the dylib when this entry was created via `-alias`.
+        import_name: Option<String>,
     },
     LinkerDefined {
         kind: LinkerSymbolKind,
@@ -108,8 +110,10 @@ pub struct Atom {
     pub align: u64,
     pub flags: u32,
     pub is_zerofill: bool,
-    /// Relocations belonging to this atom (with `offset` adjusted relative to the atom start).
-    pub relocs: Vec<Reloc>,
+    /// Offset into [`ResolvedLink::atom_relocs`] for this atom's relocations.
+    pub reloc_start: u32,
+    /// Number of relocations belonging to this atom (with `offset` adjusted relative to atom start).
+    pub reloc_len: u32,
     /// True if reachable (or `-dead_strip` is disabled).
     pub live: bool,
     /// True if this atom must never be dead-stripped.
@@ -127,8 +131,10 @@ pub struct ResolvedLink {
     /// Indices into `dylibs` that must be emitted with `LC_REEXPORT_DYLIB`.
     pub reexport_dylib_indices: FxHashSet<usize>,
     pub atoms: Vec<Atom>,
-    /// Map `(obj_idx, sect_idx)` -> sorted list of `(sect_offset, atom_idx)` for fast lookup.
-    pub section_atoms: FxHashMap<(usize, usize), Vec<(u64, usize)>>,
+    /// Flat pool of all atom relocations (indexed by `Atom::reloc_start..reloc_start + reloc_len`).
+    pub atom_relocs: Vec<Reloc>,
+    /// Dense table `section_atoms[obj_idx][sect_idx]` -> sorted list of `(sect_offset, atom_idx)`.
+    pub section_atoms: Vec<Vec<Vec<(u64, usize)>>>,
     pub globals: FxHashMap<String, GlobalSymbol>,
     /// Exported symbol names (from `-exported_symbols_list` / `-exported_symbol`, if any).
     pub explicit_exports: Option<FxHashSet<String>>,
@@ -141,14 +147,23 @@ pub struct ResolvedLink {
 }
 
 impl ResolvedLink {
+    /// Relocations belonging to `atom` (with `offset` relative to the atom start).
+    #[inline]
+    pub fn atom_relocs(&self, atom: &Atom) -> &[Reloc] {
+        let start = atom.reloc_start as usize;
+        let end = start + atom.reloc_len as usize;
+        &self.atom_relocs[start..end]
+    }
+
     /// Find the `(atom_idx, offset_in_atom)` for a given `(obj_idx, sect_idx, offset_in_section)`.
+    #[inline]
     pub fn find_atom_for_section_offset(
         &self,
         obj_idx: usize,
         sect_idx: usize,
         sect_offset: u64,
     ) -> Option<(usize, u64)> {
-        let list = self.section_atoms.get(&(obj_idx, sect_idx))?;
+        let list = self.section_atoms.get(obj_idx)?.get(sect_idx)?;
         if list.is_empty() {
             return None;
         }
@@ -250,10 +265,13 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
         }
     }
 
+    let t0 = Instant::now();
     // 2. Load all input files in parallel (respecting `config.effective_threads()`).
     let max_threads = config.effective_threads();
     let paths: Vec<PathBuf> = pending.iter().map(|p| p.path.clone()).collect();
     let loaded_files = load_input_files_parallel_with_threads(&paths, max_threads)?;
+    let t_load = t0.elapsed().as_secs_f64() * 1000.0;
+    let t_stage = Instant::now();
 
     let mut objects: Vec<ObjectFile> = Vec::new();
     let mut archives: Vec<Archive> = Vec::new();
@@ -320,11 +338,16 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
         .map(|s| s.as_str())
         .collect();
 
-    // 4. Initialize atom list, global symbol table, and undefined worklist.
+    // 4. Initialize atom list, flat relocation pool, dense section-atom map, global symbol table, and undefined worklist.
     let est_symbols: usize = objects.iter().map(|o| o.symbols.len()).sum();
+    let est_relocs: usize = objects
+        .iter()
+        .flat_map(|o| o.sections.iter())
+        .map(|s| s.relocs.len())
+        .sum();
     let mut atoms: Vec<Atom> = Vec::with_capacity(est_symbols);
-    let mut section_atoms: FxHashMap<(usize, usize), Vec<(u64, usize)>> =
-        FxHashMap::with_capacity_and_hasher(objects.len() * 8, Default::default());
+    let mut atom_relocs: Vec<Reloc> = Vec::with_capacity(est_relocs);
+    let mut section_atoms: Vec<Vec<Vec<(u64, usize)>>> = Vec::with_capacity(objects.len() + 16);
     let mut globals: FxHashMap<String, GlobalSymbol> =
         FxHashMap::with_capacity_and_hasher(est_symbols, Default::default());
     let mut undef_worklist: VecDeque<String> = VecDeque::new();
@@ -354,83 +377,133 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
         }
     }
 
-    // Parallel atom splitting across all initially loaded objects!
+    // Parallel atom splitting across all initially loaded objects using LPT work-stealing!
     let default_live = !config.dead_strip;
     let initial_obj_count = objects.len();
     let max_threads = config.effective_threads();
     if initial_obj_count >= 4 && max_threads > 1 {
-        let per_obj: Vec<(Vec<Atom>, Vec<(usize, Vec<(u64, usize)>)>)> = {
+        let per_obj: Vec<(Vec<Atom>, Vec<Reloc>, Vec<Vec<(u64, usize)>>)> = {
             let num_threads = max_threads.min(initial_obj_count);
-            let chunk_size = initial_obj_count.div_ceil(num_threads);
-            let mut results: Vec<Vec<(Vec<Atom>, Vec<(usize, Vec<(u64, usize)>)>)>> =
-                Vec::with_capacity(num_threads);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(num_threads);
-                for (ci, chunk) in objects.chunks(chunk_size).enumerate() {
-                    let base_obj_idx = ci * chunk_size;
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for (off, obj) in chunk.iter().enumerate() {
-                            let obj_idx = base_obj_idx + off;
-                            let mut obj_atoms = Vec::new();
-                            let mut obj_sect_atoms = Vec::with_capacity(obj.sections.len());
-                            for (sect_idx, sect) in obj.sections.iter().enumerate() {
-                                if should_skip_input_section(sect) {
-                                    continue;
-                                }
-                                let created = split_section_into_atoms(
-                                    obj_idx,
-                                    obj,
-                                    sect_idx,
-                                    sect,
-                                    &mut obj_atoms,
-                                    default_live,
-                                );
-                                obj_sect_atoms.push((sect_idx, created));
-                            }
-                            local.push((obj_atoms, obj_sect_atoms));
+            // Graham's LPT scheduling: dispatch objects with largest (section bytes + relocs + syms) first.
+            let weights: Vec<u64> = objects
+                .iter()
+                .map(|obj| {
+                    let sect_w: u64 = obj
+                        .sections
+                        .iter()
+                        .map(|s| s.size.saturating_add((s.relocs.len() as u64) * 32))
+                        .sum();
+                    sect_w.saturating_add((obj.symbols.len() as u64) * 16)
+                })
+                .collect();
+            let order = crate::input::lpt_order(&weights);
+            let order_ref = &order;
+            let objects_ref = &objects;
+            let next = std::sync::atomic::AtomicUsize::new(0);
+
+            let split_worker = || {
+                let mut local: Vec<(usize, Vec<Atom>, Vec<Reloc>, Vec<Vec<(u64, usize)>>)> =
+                    Vec::new();
+                loop {
+                    let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if slot >= initial_obj_count {
+                        break;
+                    }
+                    let obj_idx = order_ref[slot];
+                    let obj = &objects_ref[obj_idx];
+                    let obj_est_relocs: usize = obj.sections.iter().map(|s| s.relocs.len()).sum();
+                    let mut obj_atoms = Vec::with_capacity(obj.symbols.len());
+                    let mut obj_relocs = Vec::with_capacity(obj_est_relocs);
+                    let mut obj_sect_atoms = vec![Vec::new(); obj.sections.len()];
+                    for (sect_idx, sect) in obj.sections.iter().enumerate() {
+                        if should_skip_input_section(sect) {
+                            continue;
                         }
-                        local
-                    }));
+                        let created = split_section_into_atoms(
+                            obj_idx,
+                            obj,
+                            sect_idx,
+                            sect,
+                            &mut obj_atoms,
+                            &mut obj_relocs,
+                            default_live,
+                        );
+                        obj_sect_atoms[sect_idx] = created;
+                    }
+                    local.push((obj_idx, obj_atoms, obj_relocs, obj_sect_atoms));
                 }
+                local
+            };
+
+            let mut worker_results = Vec::with_capacity(num_threads);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(num_threads - 1);
+                for _ in 0..(num_threads - 1) {
+                    handles.push(scope.spawn(split_worker));
+                }
+                let main_res = split_worker();
                 for h in handles {
-                    results.push(h.join().expect("atom split worker panicked"));
+                    worker_results.push(h.join().expect("atom split worker panicked"));
                 }
+                worker_results.push(main_res);
             });
-            results.into_iter().flatten().collect()
+
+            let mut slots: Vec<Option<(Vec<Atom>, Vec<Reloc>, Vec<Vec<(u64, usize)>>)>> =
+                (0..initial_obj_count).map(|_| None).collect();
+            for batch in worker_results {
+                for (obj_idx, obj_atoms, obj_relocs, obj_sect_atoms) in batch {
+                    slots[obj_idx] = Some((obj_atoms, obj_relocs, obj_sect_atoms));
+                }
+            }
+            slots.into_iter().map(|s| s.unwrap()).collect()
         };
 
-        for (obj_idx, (mut obj_atoms, obj_sect_atoms)) in per_obj.into_iter().enumerate() {
+        for (mut obj_atoms, obj_relocs, mut obj_sect_atoms) in per_obj {
             let atom_base = atoms.len();
+            let reloc_base = atom_relocs.len() as u32;
             for (i, a) in obj_atoms.iter_mut().enumerate() {
                 a.index = atom_base + i;
+                if a.reloc_len > 0 {
+                    a.reloc_start += reloc_base;
+                }
             }
             atoms.extend(obj_atoms);
-            for (sect_idx, mut list) in obj_sect_atoms {
-                for (_, a_idx) in &mut list {
+            atom_relocs.extend(obj_relocs);
+            for list in &mut obj_sect_atoms {
+                for (_, a_idx) in list.iter_mut() {
                     *a_idx += atom_base;
                 }
-                section_atoms.insert((obj_idx, sect_idx), list);
             }
+            section_atoms.push(obj_sect_atoms);
         }
 
-        // Register symbols & linker options for all initially loaded objects.
-        for obj_idx in 0..initial_obj_count {
-            register_object_symbols_and_options(
-                obj_idx,
-                &objects[obj_idx],
-                &mut atoms,
-                &section_atoms,
-                &mut globals,
-                &mut undef_worklist,
-                &mut seen_linker_opts,
-                &mut archives,
-                &mut extracted_members,
-                &mut dylibs,
-                &mut dylib_install_names,
-                &mut reexport_cache,
-                config,
-            )?;
+        // Sharded parallel symbol resolution across NUM_SHARDS = 16 disjoint shards
+        // (zero lock contention, 100% deterministic `(obj_idx, sym_idx)` precedence & error reporting).
+        let t_split = t_stage.elapsed().as_secs_f64() * 1000.0;
+        let t_reg_start = Instant::now();
+        register_initial_objects_sharded(
+            initial_obj_count,
+            &objects,
+            &mut atoms,
+            &section_atoms,
+            &mut globals,
+            &mut undef_worklist,
+            &mut seen_linker_opts,
+            &mut archives,
+            &mut extracted_members,
+            &mut dylibs,
+            &mut dylib_install_names,
+            &mut reexport_cache,
+            config,
+            max_threads,
+        )?;
+        if config.perf_stats {
+            eprintln!(
+                "[mac-mold perf]   resolve-sub: load={:.2}ms split={:.2}ms reg={:.2}ms",
+                t_load,
+                t_split,
+                t_reg_start.elapsed().as_secs_f64() * 1000.0,
+            );
         }
     } else {
         for obj_idx in 0..initial_obj_count {
@@ -438,6 +511,7 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
                 obj_idx,
                 &objects[obj_idx],
                 &mut atoms,
+                &mut atom_relocs,
                 &mut section_atoms,
                 &mut globals,
                 &mut undef_worklist,
@@ -449,6 +523,45 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
                 &mut reexport_cache,
                 config,
             )?;
+        }
+    }
+
+    // 4b. If `-alias <old> <new>` targets a symbol inside a lazy archive, pull that archive
+    //     member now so `<old>` is defined before alias resolution (and its transitive deps
+    //     enter `undef_worklist` for step 5).
+    if !config.aliases.is_empty() && !archives.is_empty() {
+        for (old_name, _) in &config.aliases {
+            if matches!(
+                globals.get(old_name),
+                None | Some(GlobalSymbol::Undefined { .. })
+            ) {
+                for (ar_idx, ar) in archives.iter().enumerate() {
+                    if let Some((member_idx, _)) = ar.find_member_for_symbol(old_name) {
+                        if extracted_members[ar_idx].insert(member_idx) {
+                            let obj = ar.parse_member(member_idx)?;
+                            let obj_idx = objects.len();
+                            objects.push(obj);
+                            ingest_object(
+                                obj_idx,
+                                &objects[obj_idx],
+                                &mut atoms,
+                                &mut atom_relocs,
+                                &mut section_atoms,
+                                &mut globals,
+                                &mut undef_worklist,
+                                &mut seen_linker_opts,
+                                &mut archives,
+                                &mut extracted_members,
+                                &mut dylibs,
+                                &mut dylib_install_names,
+                                &mut reexport_cache,
+                                config,
+                            )?;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -471,6 +584,7 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
                         obj_idx,
                         &objects[obj_idx],
                         &mut atoms,
+                        &mut atom_relocs,
                         &mut section_atoms,
                         &mut globals,
                         &mut undef_worklist,
@@ -488,35 +602,141 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
         }
     }
 
-    // 5b. Apply `-alias <old> <new>` / `-alias_list` BEFORE checking undefined symbols
-    //     so references to `<new>` from input `.o` files resolve cleanly to `<old>`.
-    for (old_name, new_name) in &config.aliases {
-        if let Some(existing) = globals.get(old_name).cloned() {
-            if !matches!(existing, GlobalSymbol::Undefined { .. }) {
-                let aliased = match existing {
-                    GlobalSymbol::Defined {
-                        obj_idx,
-                        sym_idx,
-                        atom_idx,
-                        atom_offset,
-                        weak,
-                        is_tlv,
-                        ..
-                    } => {
-                        atoms[atom_idx].no_dead_strip = true;
+    // 5a. Materialize synthetic zerofill atoms for winning Common symbols BEFORE `-alias`
+    //     so aliasing a common symbol shares the exact same atom (same runtime address).
+    let common_names: Vec<String> = globals
+        .iter()
+        .filter_map(|(name, sym)| match sym {
+            GlobalSymbol::Common { .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    for name in common_names {
+        if let Some(GlobalSymbol::Common {
+            obj_idx,
+            sym_idx,
+            size,
+            align,
+            atom_idx,
+        }) = globals.get_mut(&name)
+        {
+            let idx = atoms.len();
+            *atom_idx = idx;
+            atoms.push(Atom {
+                index: idx,
+                source: AtomSource::Common {
+                    obj_idx: *obj_idx,
+                    sym_idx: *sym_idx,
+                },
+                segname: Cow::Borrowed("__DATA"),
+                sectname: Cow::Borrowed("__common"),
+                size: *size,
+                align: *align,
+                flags: S_ZEROFILL,
+                is_zerofill: true,
+                reloc_start: 0,
+                reloc_len: 0,
+                live: !config.dead_strip,
+                no_dead_strip: false,
+            });
+        }
+    }
+
+    // 5b. Apply `-alias <old> <new>` / `-alias_list` via fixed-point loop BEFORE checking
+    //     undefined symbols so forward/reverse alias chains, common symbols, linker-defined
+    //     symbols, and dylib imports all resolve cleanly.
+    let mut has_objc_stubs = false;
+    if !config.aliases.is_empty() {
+        let mut applied = vec![false; config.aliases.len()];
+        loop {
+            let mut progress = false;
+            for (idx, (old_name, new_name)) in config.aliases.iter().enumerate() {
+                if applied[idx] {
+                    continue;
+                }
+                let resolved_target = match globals.get(old_name).cloned() {
+                    Some(existing) if !matches!(existing, GlobalSymbol::Undefined { .. }) => {
+                        Some(existing)
+                    }
+                    _ => {
+                        if let Some(kind) = match_linker_symbol(old_name, config.output_kind) {
+                            if matches!(kind, LinkerSymbolKind::ObjcMsgSendStub(_)) {
+                                has_objc_stubs = true;
+                            }
+                            Some(GlobalSymbol::LinkerDefined { kind })
+                        } else if let Some((dylib_idx, weak_def, is_tlv)) =
+                            find_symbol_in_dylibs(&dylibs, old_name)
+                        {
+                            Some(GlobalSymbol::Dylib {
+                                dylib_idx,
+                                weak_def,
+                                is_tlv,
+                                import_name: Some(old_name.clone()),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(existing) = resolved_target {
+                    let aliased = match existing {
                         GlobalSymbol::Defined {
                             obj_idx,
                             sym_idx,
                             atom_idx,
                             atom_offset,
                             weak,
-                            private_extern: false,
                             is_tlv,
+                            ..
+                        } => {
+                            atoms[atom_idx].no_dead_strip = true;
+                            GlobalSymbol::Defined {
+                                obj_idx,
+                                sym_idx,
+                                atom_idx,
+                                atom_offset,
+                                weak,
+                                private_extern: false,
+                                is_tlv,
+                            }
                         }
-                    }
-                    other => other,
-                };
-                globals.insert(new_name.clone(), aliased);
+                        GlobalSymbol::Common {
+                            obj_idx,
+                            sym_idx,
+                            atom_idx,
+                            ..
+                        } => {
+                            atoms[atom_idx].no_dead_strip = true;
+                            GlobalSymbol::Defined {
+                                obj_idx,
+                                sym_idx,
+                                atom_idx,
+                                atom_offset: 0,
+                                weak: false,
+                                private_extern: false,
+                                is_tlv: false,
+                            }
+                        }
+                        GlobalSymbol::Dylib {
+                            dylib_idx,
+                            weak_def,
+                            is_tlv,
+                            import_name,
+                        } => GlobalSymbol::Dylib {
+                            dylib_idx,
+                            weak_def,
+                            is_tlv,
+                            import_name: import_name.or_else(|| Some(old_name.clone())),
+                        },
+                        other => other,
+                    };
+                    globals.insert(new_name.clone(), aliased);
+                    applied[idx] = true;
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
             }
         }
     }
@@ -524,7 +744,6 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
     // 6. Resolve remaining undefined symbols against linker-defined symbols and dylibs.
     let mut unresolved_errors: Vec<(String, Vec<String>)> = Vec::new();
     let mut has_dynamic_lookup = false;
-    let mut has_objc_stubs = false;
     let undef_names: Vec<String> = globals
         .iter()
         .filter_map(|(name, sym)| match sym {
@@ -559,6 +778,7 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
                     dylib_idx,
                     weak_def: weak_def || weak_ref,
                     is_tlv,
+                    import_name: None,
                 },
             );
             continue;
@@ -596,6 +816,7 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
                     dylib_idx,
                     weak_def,
                     is_tlv,
+                    import_name: None,
                 },
             );
         } else {
@@ -611,7 +832,7 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
         return Err(LinkerError::UndefinedSymbols(unresolved_errors));
     }
 
-    // 7. Create synthetic zerofill atoms for winning Common symbols, and `-sectcreate` raw atoms.
+    // 7. Create `-sectcreate` raw atoms.
     for (seg, sect, file_path) in &config.sectcreate {
         let bytes = std::fs::read(file_path).map_err(|e| LinkerError::io(file_path, e))?;
         let idx = atoms.len();
@@ -625,47 +846,11 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
             align: 1,
             flags: crate::macho::S_REGULAR,
             is_zerofill: false,
-            relocs: Vec::new(),
+            reloc_start: 0,
+            reloc_len: 0,
             live: true,
             no_dead_strip: true,
         });
-    }
-
-    let common_names: Vec<String> = globals
-        .iter()
-        .filter_map(|(name, sym)| match sym {
-            GlobalSymbol::Common { .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
-    for name in common_names {
-        if let Some(GlobalSymbol::Common {
-            obj_idx,
-            sym_idx,
-            size,
-            align,
-            atom_idx,
-        }) = globals.get_mut(&name)
-        {
-            let idx = atoms.len();
-            *atom_idx = idx;
-            atoms.push(Atom {
-                index: idx,
-                source: AtomSource::Common {
-                    obj_idx: *obj_idx,
-                    sym_idx: *sym_idx,
-                },
-                segname: Cow::Borrowed("__DATA"),
-                sectname: Cow::Borrowed("__common"),
-                size: *size,
-                align: *align,
-                flags: S_ZEROFILL,
-                is_zerofill: true,
-                relocs: Vec::new(),
-                live: !config.dead_strip,
-                no_dead_strip: false,
-            });
-        }
     }
 
     // 8. Dead-stripping (`-dead_strip`) reachability pass.
@@ -674,6 +859,7 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
             config,
             &objects,
             &mut atoms,
+            &atom_relocs,
             &section_atoms,
             &globals,
             explicit_exports.as_ref(),
@@ -685,42 +871,44 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
     }
 
     // 9. Determine which dylibs are actually referenced by live atoms, unwind personalities, or ObjC stubs.
+    //    Seed unconditionally-kept dylibs FIRST so single-dylib links (e.g. `-lSystem`) skip scanning all atoms!
     let mut referenced_dylibs: FxHashSet<usize> = FxHashSet::default();
-    for atom in &atoms {
-        if !atom.live {
-            continue;
+    for &idx in &reexport_dylib_indices {
+        referenced_dylibs.insert(idx);
+    }
+    for (idx, d) in dylibs.iter().enumerate() {
+        if d.install_name.contains("libSystem") {
+            referenced_dylibs.insert(idx);
         }
-        let AtomSource::ObjectSection { obj_idx, .. } = atom.source else {
-            continue;
-        };
-        let obj = &objects[obj_idx];
-        for reloc in &atom.relocs {
-            if reloc.kind == ARM64_RELOC_ADDEND || !reloc.is_extern {
-                continue;
-            }
-            if let Some(sym) = obj.symbols.get(reloc.symbol_or_section as usize) {
-                if sym.is_external() {
-                    if let Some(GlobalSymbol::Dylib { dylib_idx, .. }) = globals.get(&sym.name) {
-                        referenced_dylibs.insert(*dylib_idx);
-                    }
-                }
-            }
+    }
+    if has_objc_stubs {
+        if let Some(GlobalSymbol::Dylib { dylib_idx, .. }) = globals.get("_objc_msgSend") {
+            referenced_dylibs.insert(*dylib_idx);
         }
     }
 
-    // Also include dylibs referenced by `__LD,__compact_unwind` personality pointers.
-    for obj in &objects {
-        for sect in &obj.sections {
-            if sect.segname == "__LD" && sect.sectname == "__compact_unwind" {
-                for reloc in &sect.relocs {
-                    if reloc.is_extern && (reloc.offset % 32) == 16 {
-                        if let Some(sym) = obj.symbols.get(reloc.symbol_or_section as usize) {
-                            if sym.is_external() {
-                                if let Some(GlobalSymbol::Dylib { dylib_idx, .. }) =
-                                    globals.get(&sym.name)
-                                {
-                                    referenced_dylibs.insert(*dylib_idx);
-                                }
+    if referenced_dylibs.len() < dylibs.len() {
+        'atom_scan: for atom in &atoms {
+            if !atom.live || atom.reloc_len == 0 {
+                continue;
+            }
+            let AtomSource::ObjectSection { obj_idx, .. } = atom.source else {
+                continue;
+            };
+            let obj = &objects[obj_idx];
+            let r_start = atom.reloc_start as usize;
+            let r_end = r_start + atom.reloc_len as usize;
+            for reloc in &atom_relocs[r_start..r_end] {
+                if reloc.kind == ARM64_RELOC_ADDEND || !reloc.is_extern {
+                    continue;
+                }
+                if let Some(sym) = obj.symbols.get(reloc.symbol_or_section as usize) {
+                    if sym.is_external() {
+                        if let Some(GlobalSymbol::Dylib { dylib_idx, .. }) = globals.get(&sym.name)
+                        {
+                            referenced_dylibs.insert(*dylib_idx);
+                            if referenced_dylibs.len() == dylibs.len() {
+                                break 'atom_scan;
                             }
                         }
                     }
@@ -729,20 +917,29 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
         }
     }
 
-    // Include `_objc_msgSend`'s dylib if any `_objc_msgSend$<sel>` stub was synthesized.
-    if has_objc_stubs {
-        if let Some(GlobalSymbol::Dylib { dylib_idx, .. }) = globals.get("_objc_msgSend") {
-            referenced_dylibs.insert(*dylib_idx);
-        }
-    }
-
-    // Always keep re-exported dylibs and libSystem if loaded.
-    for &idx in &reexport_dylib_indices {
-        referenced_dylibs.insert(idx);
-    }
-    for (idx, d) in dylibs.iter().enumerate() {
-        if d.install_name.contains("libSystem") {
-            referenced_dylibs.insert(idx);
+    // Also include dylibs referenced by `__LD,__compact_unwind` personality pointers.
+    if referenced_dylibs.len() < dylibs.len() {
+        'unwind_scan: for obj in &objects {
+            for sect in &obj.sections {
+                if sect.segname == "__LD" && sect.sectname == "__compact_unwind" {
+                    for reloc in &sect.relocs {
+                        if reloc.is_extern && (reloc.offset % 32) == 16 {
+                            if let Some(sym) = obj.symbols.get(reloc.symbol_or_section as usize) {
+                                if sym.is_external() {
+                                    if let Some(GlobalSymbol::Dylib { dylib_idx, .. }) =
+                                        globals.get(&sym.name)
+                                    {
+                                        referenced_dylibs.insert(*dylib_idx);
+                                        if referenced_dylibs.len() == dylibs.len() {
+                                            break 'unwind_scan;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -765,6 +962,7 @@ pub fn resolve(config: &LinkerConfig) -> Result<ResolvedLink> {
         dylib_to_ordinal,
         reexport_dylib_indices,
         atoms,
+        atom_relocs,
         section_atoms,
         globals,
         explicit_exports,
@@ -915,7 +1113,8 @@ fn ingest_object(
     obj_idx: usize,
     obj: &ObjectFile,
     atoms: &mut Vec<Atom>,
-    section_atoms: &mut FxHashMap<(usize, usize), Vec<(u64, usize)>>,
+    atom_relocs: &mut Vec<Reloc>,
+    section_atoms: &mut Vec<Vec<Vec<(u64, usize)>>>,
     globals: &mut FxHashMap<String, GlobalSymbol>,
     undef_worklist: &mut VecDeque<String>,
     seen_linker_opts: &mut FxHashSet<Vec<String>>,
@@ -927,14 +1126,24 @@ fn ingest_object(
     config: &LinkerConfig,
 ) -> Result<()> {
     // 1. Split each non-debug, non-compact_unwind section into atoms.
+    let mut obj_sect_atoms = vec![Vec::new(); obj.sections.len()];
     for (sect_idx, sect) in obj.sections.iter().enumerate() {
         if should_skip_input_section(sect) {
             continue;
         }
-        let created =
-            split_section_into_atoms(obj_idx, obj, sect_idx, sect, atoms, !config.dead_strip);
-        section_atoms.insert((obj_idx, sect_idx), created);
+        let created = split_section_into_atoms(
+            obj_idx,
+            obj,
+            sect_idx,
+            sect,
+            atoms,
+            atom_relocs,
+            !config.dead_strip,
+        );
+        obj_sect_atoms[sect_idx] = created;
     }
+    debug_assert_eq!(section_atoms.len(), obj_idx);
+    section_atoms.push(obj_sect_atoms);
 
     register_object_symbols_and_options(
         obj_idx,
@@ -953,12 +1162,369 @@ fn ingest_object(
     )
 }
 
+const SYMBOL_SHARD_COUNT: usize = 16;
+
+#[inline]
+fn symbol_shard(name: &str) -> usize {
+    let mut h = crate::hash::FxHasher::default();
+    std::hash::Hasher::write(&mut h, name.as_bytes());
+    (std::hash::Hasher::finish(&h) as usize) & (SYMBOL_SHARD_COUNT - 1)
+}
+
+/// Sharded parallel symbol resolution for initially loaded objects (`objects[0..initial_obj_count]`).
+///
+/// Partitions external symbols across 16 disjoint shards by `fx_hash(name) & 15` in exact
+/// `(obj_idx, sym_idx)` order, resolves each shard independently in parallel with zero lock
+/// contention, and deterministically merges the resulting shard maps, `no_dead_strip` flags,
+/// `undef_worklist` entries, and earliest duplicate-symbol error (matching `--threads 1` exactly).
+#[allow(clippy::too_many_arguments)]
+fn register_initial_objects_sharded(
+    initial_obj_count: usize,
+    objects: &[ObjectFile],
+    atoms: &mut [Atom],
+    section_atoms: &[Vec<Vec<(u64, usize)>>],
+    globals: &mut FxHashMap<String, GlobalSymbol>,
+    undef_worklist: &mut VecDeque<String>,
+    seen_linker_opts: &mut FxHashSet<Vec<String>>,
+    archives: &mut Vec<Archive>,
+    extracted_members: &mut Vec<FxHashSet<usize>>,
+    dylibs: &mut Vec<DylibFile>,
+    dylib_install_names: &mut FxHashSet<String>,
+    reexport_cache: &mut FxHashMap<PathBuf, DylibFile>,
+    config: &LinkerConfig,
+    max_threads: usize,
+) -> Result<()> {
+    let total_syms: usize = objects[..initial_obj_count]
+        .iter()
+        .map(|o| o.symbols.len())
+        .sum();
+    let per_shard_cap = (total_syms / SYMBOL_SHARD_COUNT).max(16);
+
+    let mut shard_entries: Vec<Vec<(u32, u32)>> = (0..SYMBOL_SHARD_COUNT)
+        .map(|_| Vec::with_capacity(per_shard_cap))
+        .collect();
+
+    // 1. Partition external symbols into 16 shards in exact `(obj_idx, sym_idx)` order,
+    //    and mark local `N_NO_DEAD_STRIP` atoms (`#[used]` statics).
+    for (obj_idx, obj) in objects[..initial_obj_count].iter().enumerate() {
+        let obj_sect_atoms = &section_atoms[obj_idx];
+        for (sym_pos, sym) in obj.symbols.iter().enumerate() {
+            if sym.is_stab() {
+                continue;
+            }
+            if !sym.is_external() {
+                if sym.is_defined() && sym.is_no_dead_strip() {
+                    if let Some(sect_idx) = sym.section_index() {
+                        if let Some(atom_list) = obj_sect_atoms.get(sect_idx) {
+                            if !atom_list.is_empty() {
+                                let (atom_idx, _) =
+                                    find_in_atom_list(atom_list, sym.section_offset);
+                                atoms[atom_idx].no_dead_strip = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if sym.name.is_empty() {
+                continue;
+            }
+            let shard = symbol_shard(&sym.name);
+            shard_entries[shard].push((obj_idx as u32, sym_pos as u32));
+        }
+    }
+
+    // 2. Move any pre-seeded globals (entry symbol, `-u` symbols) into their owning shards.
+    let mut shard_globals: Vec<FxHashMap<String, GlobalSymbol>> = (0..SYMBOL_SHARD_COUNT)
+        .map(|s| {
+            FxHashMap::with_capacity_and_hasher(
+                shard_entries[s].len().max(16),
+                Default::default(),
+            )
+        })
+        .collect();
+    for (k, v) in globals.drain() {
+        let s = symbol_shard(&k);
+        shard_globals[s].insert(k, v);
+    }
+
+    // 3. Resolve all 16 shards in parallel across `num_workers` threads (work-stealing by shard).
+    struct ShardOutput {
+        no_dead_strip_atoms: Vec<usize>,
+        new_undefs: Vec<(u32, u32, String)>,
+        error: Option<(u32, u32, LinkerError)>,
+    }
+
+    let num_workers = max_threads.min(SYMBOL_SHARD_COUNT);
+    let entries_ref = &shard_entries;
+    let objects_ref = &objects[..initial_obj_count];
+
+    // Assign shards round-robin across workers (`shard_id % num_workers`) for zero-lock, 100% safe parallelism.
+    let mut worker_buckets: Vec<Vec<(usize, FxHashMap<String, GlobalSymbol>)>> =
+        (0..num_workers).map(|_| Vec::new()).collect();
+    for (s, map) in shard_globals.into_iter().enumerate() {
+        worker_buckets[s % num_workers].push((s, map));
+    }
+
+    let mut worker_outputs: Vec<Vec<(usize, FxHashMap<String, GlobalSymbol>, ShardOutput)>> =
+        Vec::with_capacity(num_workers);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(num_workers);
+        for bucket in worker_buckets {
+            handles.push(scope.spawn(move || {
+                let mut done = Vec::with_capacity(bucket.len());
+                let mut obj_name_cache: FxHashMap<u32, String> = FxHashMap::default();
+                for (shard_id, mut map) in bucket {
+                    let mut no_dead_strip_atoms = Vec::new();
+                    let mut new_undefs = Vec::new();
+                    let mut error: Option<(u32, u32, LinkerError)> = None;
+
+                    for &(obj_u32, sym_pos_u32) in &entries_ref[shard_id] {
+                        let obj_idx = obj_u32 as usize;
+                        let obj = &objects_ref[obj_idx];
+                        let sym = &obj.symbols[sym_pos_u32 as usize];
+                        let obj_sect_atoms = &section_atoms[obj_idx];
+
+                        if sym.is_defined() {
+                            let Some(sect_idx) = sym.section_index() else {
+                                continue;
+                            };
+                            let sect = &obj.sections[sect_idx];
+                            if should_skip_input_section(sect) {
+                                continue;
+                            }
+                            let Some(atom_list) = obj_sect_atoms.get(sect_idx) else {
+                                continue;
+                            };
+                            if atom_list.is_empty() {
+                                continue;
+                            }
+                            let (atom_idx, atom_offset) =
+                                find_in_atom_list(atom_list, sym.section_offset);
+                            if sym.is_no_dead_strip() {
+                                no_dead_strip_atoms.push(atom_idx);
+                            }
+                            let is_tlv = sect.section_type() == S_THREAD_LOCAL_VARIABLES;
+                            let new_sym = GlobalSymbol::Defined {
+                                obj_idx,
+                                sym_idx: sym.index,
+                                atom_idx,
+                                atom_offset,
+                                weak: sym.is_weak_def(),
+                                private_extern: sym.is_private_external(),
+                                is_tlv,
+                            };
+
+                            if let Some(existing) = map.get_mut(&sym.name) {
+                                match existing {
+                                    GlobalSymbol::Undefined { .. }
+                                    | GlobalSymbol::Common { .. }
+                                    | GlobalSymbol::Dylib { .. }
+                                    | GlobalSymbol::LinkerDefined { .. }
+                                    | GlobalSymbol::DynamicLookup { .. } => {
+                                        *existing = new_sym;
+                                    }
+                                    GlobalSymbol::Defined {
+                                        weak: existing_weak,
+                                        obj_idx: existing_obj,
+                                        ..
+                                    } => {
+                                        if !*existing_weak && !sym.is_weak_def() {
+                                            if *existing_obj != obj_idx {
+                                                let second_name = obj_name_cache
+                                                    .entry(obj_u32)
+                                                    .or_insert_with(|| obj.display_name())
+                                                    .clone();
+                                                error = Some((
+                                                    obj_u32,
+                                                    sym_pos_u32,
+                                                    LinkerError::DuplicateSymbol {
+                                                        name: sym.name.clone(),
+                                                        first: format!("object #{}", existing_obj),
+                                                        second: second_name,
+                                                    },
+                                                ));
+                                                break;
+                                            }
+                                        } else if *existing_weak && !sym.is_weak_def() {
+                                            *existing = new_sym;
+                                        }
+                                    }
+                                    GlobalSymbol::Absolute {
+                                        weak: existing_weak,
+                                        ..
+                                    } => {
+                                        if *existing_weak && !sym.is_weak_def() {
+                                            *existing = new_sym;
+                                        }
+                                    }
+                                }
+                            } else {
+                                map.insert(sym.name.clone(), new_sym);
+                            }
+                        } else if sym.is_common() {
+                            let size = sym.n_value;
+                            let align = sym.common_alignment();
+                            match map.get_mut(&sym.name) {
+                                None | Some(GlobalSymbol::Undefined { .. }) => {
+                                    map.insert(
+                                        sym.name.clone(),
+                                        GlobalSymbol::Common {
+                                            obj_idx,
+                                            sym_idx: sym.index,
+                                            size,
+                                            align,
+                                            atom_idx: usize::MAX,
+                                        },
+                                    );
+                                }
+                                Some(GlobalSymbol::Common {
+                                    size: cur_size,
+                                    align: cur_align,
+                                    ..
+                                }) => {
+                                    *cur_size = (*cur_size).max(size);
+                                    *cur_align = (*cur_align).max(align);
+                                }
+                                _ => {}
+                            }
+                        } else if sym.is_abs() {
+                            let new_abs = GlobalSymbol::Absolute {
+                                value: sym.n_value,
+                                weak: sym.is_weak_def(),
+                                private_extern: sym.is_private_external(),
+                            };
+                            match map.get(&sym.name) {
+                                None | Some(GlobalSymbol::Undefined { .. }) => {
+                                    map.insert(sym.name.clone(), new_abs);
+                                }
+                                _ => {}
+                            }
+                        } else if sym.is_undefined() {
+                            let is_weak = sym.is_weak_ref();
+                            match map.get_mut(&sym.name) {
+                                None => {
+                                    let ref_name = obj_name_cache
+                                        .entry(obj_u32)
+                                        .or_insert_with(|| obj.display_name())
+                                        .clone();
+                                    map.insert(
+                                        sym.name.clone(),
+                                        GlobalSymbol::Undefined {
+                                            weak_ref: is_weak,
+                                            referenced_from: vec![ref_name],
+                                        },
+                                    );
+                                    if !is_weak {
+                                        new_undefs.push((obj_u32, sym_pos_u32, sym.name.clone()));
+                                    }
+                                }
+                                Some(GlobalSymbol::Undefined {
+                                    weak_ref,
+                                    referenced_from,
+                                }) => {
+                                    let was_weak = *weak_ref;
+                                    *weak_ref = *weak_ref && is_weak;
+                                    if was_weak && !*weak_ref {
+                                        new_undefs.push((obj_u32, sym_pos_u32, sym.name.clone()));
+                                    }
+                                    if referenced_from.len() < 4 {
+                                        let ref_name = obj_name_cache
+                                            .entry(obj_u32)
+                                            .or_insert_with(|| obj.display_name())
+                                            .clone();
+                                        if !referenced_from.contains(&ref_name) {
+                                            referenced_from.push(ref_name);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    done.push((
+                        shard_id,
+                        map,
+                        ShardOutput {
+                            no_dead_strip_atoms,
+                            new_undefs,
+                            error,
+                        },
+                    ));
+                }
+                done
+            }));
+        }
+        for h in handles {
+            worker_outputs.push(h.join().expect("symbol shard worker panicked"));
+        }
+    });
+
+    // 4. Deterministically check for the earliest `(obj_idx, sym_pos)` duplicate-symbol error.
+    let mut earliest_err: Option<(u32, u32, LinkerError)> = None;
+    let mut total_globals = 0usize;
+    let mut all_undefs: Vec<(u32, u32, String)> = Vec::new();
+
+    for batch in &mut worker_outputs {
+        for (_, map, out) in batch.iter_mut() {
+            if let Some((o, s, err)) = out.error.take() {
+                match &earliest_err {
+                    Some((eo, es, _)) if (*eo, *es) <= (o, s) => {}
+                    _ => earliest_err = Some((o, s, err)),
+                }
+            }
+            total_globals += map.len();
+        }
+    }
+    if let Some((_, _, err)) = earliest_err {
+        return Err(err);
+    }
+
+    // 5. Merge disjoint shard maps, `no_dead_strip` flags, and deterministically ordered `undef_worklist`.
+    globals.reserve(total_globals);
+    for batch in worker_outputs {
+        for (_, map, out) in batch {
+            for atom_idx in out.no_dead_strip_atoms {
+                atoms[atom_idx].no_dead_strip = true;
+            }
+            all_undefs.extend(out.new_undefs);
+            globals.extend(map);
+        }
+    }
+    all_undefs.sort_unstable_by_key(|&(o, s, _)| (o, s));
+    for (_, _, name) in all_undefs {
+        undef_worklist.push_back(name);
+    }
+
+    // 6. Process `LC_LINKER_OPTION` auto-linking in deterministic `0..initial_obj_count` order.
+    for obj in &objects[..initial_obj_count] {
+        for opts in &obj.linker_options {
+            if !seen_linker_opts.insert(opts.clone()) {
+                continue;
+            }
+            process_linker_option(
+                opts,
+                config,
+                archives,
+                extracted_members,
+                dylibs,
+                dylib_install_names,
+                reexport_cache,
+            );
+        }
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn register_object_symbols_and_options(
     obj_idx: usize,
     obj: &ObjectFile,
     atoms: &mut [Atom],
-    section_atoms: &FxHashMap<(usize, usize), Vec<(u64, usize)>>,
+    section_atoms: &[Vec<Vec<(u64, usize)>>],
     globals: &mut FxHashMap<String, GlobalSymbol>,
     undef_worklist: &mut VecDeque<String>,
     seen_linker_opts: &mut FxHashSet<Vec<String>>,
@@ -976,6 +1542,7 @@ fn register_object_symbols_and_options(
             .get_or_insert_with(|| obj.display_name())
             .clone()
     };
+    let obj_sect_atoms = &section_atoms[obj_idx];
 
     for sym in &obj.symbols {
         if sym.is_stab() {
@@ -986,9 +1553,11 @@ fn register_object_symbols_and_options(
         if !sym.is_external() {
             if sym.is_defined() && sym.is_no_dead_strip() {
                 if let Some(sect_idx) = sym.section_index() {
-                    if let Some(atom_list) = section_atoms.get(&(obj_idx, sect_idx)) {
-                        let (atom_idx, _) = find_in_atom_list(atom_list, sym.section_offset);
-                        atoms[atom_idx].no_dead_strip = true;
+                    if let Some(atom_list) = obj_sect_atoms.get(sect_idx) {
+                        if !atom_list.is_empty() {
+                            let (atom_idx, _) = find_in_atom_list(atom_list, sym.section_offset);
+                            atoms[atom_idx].no_dead_strip = true;
+                        }
                     }
                 }
             }
@@ -1007,9 +1576,12 @@ fn register_object_symbols_and_options(
             if should_skip_input_section(sect) {
                 continue;
             }
-            let Some(atom_list) = section_atoms.get(&(obj_idx, sect_idx)) else {
+            let Some(atom_list) = obj_sect_atoms.get(sect_idx) else {
                 continue;
             };
+            if atom_list.is_empty() {
+                continue;
+            }
             let (atom_idx, atom_offset) = find_in_atom_list(atom_list, sym.section_offset);
             if sym.is_no_dead_strip() {
                 atoms[atom_idx].no_dead_strip = true;
@@ -1025,17 +1597,14 @@ fn register_object_symbols_and_options(
                 is_tlv,
             };
 
-            match globals.entry(sym.name.clone()) {
-                Entry::Vacant(v) => {
-                    v.insert(new_sym);
-                }
-                Entry::Occupied(mut o) => match o.get() {
+            if let Some(existing) = globals.get_mut(&sym.name) {
+                match existing {
                     GlobalSymbol::Undefined { .. }
                     | GlobalSymbol::Common { .. }
                     | GlobalSymbol::Dylib { .. }
                     | GlobalSymbol::LinkerDefined { .. }
                     | GlobalSymbol::DynamicLookup { .. } => {
-                        o.insert(new_sym);
+                        *existing = new_sym;
                     }
                     GlobalSymbol::Defined {
                         weak: existing_weak,
@@ -1051,7 +1620,7 @@ fn register_object_symbols_and_options(
                                 });
                             }
                         } else if *existing_weak && !sym.is_weak_def() {
-                            o.insert(new_sym);
+                            *existing = new_sym;
                         }
                     }
                     GlobalSymbol::Absolute {
@@ -1059,10 +1628,12 @@ fn register_object_symbols_and_options(
                         ..
                     } => {
                         if *existing_weak && !sym.is_weak_def() {
-                            o.insert(new_sym);
+                            *existing = new_sym;
                         }
                     }
-                },
+                }
+            } else {
+                globals.insert(sym.name.clone(), new_sym);
             }
         } else if sym.is_common() {
             let size = sym.n_value;
@@ -1272,6 +1843,7 @@ fn split_section_into_atoms(
     sect_idx: usize,
     sect: &InputSection,
     atoms: &mut Vec<Atom>,
+    atom_relocs: &mut Vec<Reloc>,
     default_live: bool,
 ) -> Vec<(u64, usize)> {
     let no_dead_strip = is_no_dead_strip_section(sect);
@@ -1301,10 +1873,14 @@ fn split_section_into_atoms(
     let seg_cow = intern_macho_name(&sect.segname);
     let sect_cow = intern_macho_name(&sect.sectname);
 
+    // Copy section relocs directly into the flat `atom_relocs` pool and sort in-place!
+    let pool_start = atom_relocs.len();
+    atom_relocs.extend_from_slice(&sect.relocs);
+    let pool_end = atom_relocs.len();
+    sort_relocs_fast(&mut atom_relocs[pool_start..pool_end]);
+
     // Fast path: single atom covering the entire section.
     if split_offsets.len() == 1 {
-        let mut atom_relocs = sect.relocs.clone();
-        sort_relocs_fast(&mut atom_relocs);
         let atom_idx = atoms.len();
         atoms.push(Atom {
             index: atom_idx,
@@ -1319,18 +1895,16 @@ fn split_section_into_atoms(
             align: sect_align,
             flags: sect.flags,
             is_zerofill: sect.is_zerofill(),
-            relocs: atom_relocs,
+            reloc_start: pool_start as u32,
+            reloc_len: (pool_end - pool_start) as u32,
             live: default_live,
             no_dead_strip,
         });
         return vec![(0, atom_idx)];
     }
 
-    let mut sorted_relocs = sect.relocs.clone();
-    sort_relocs_fast(&mut sorted_relocs);
-
     let mut created: Vec<(u64, usize)> = Vec::with_capacity(split_offsets.len());
-    let mut rel_cursor = 0usize;
+    let mut rel_cursor = pool_start;
 
     for i in 0..split_offsets.len() {
         let start = split_offsets[i];
@@ -1348,23 +1922,21 @@ fn split_section_into_atoms(
             off_align.min(sect_align).max(1)
         };
 
-        let mut atom_relocs = Vec::new();
-        while rel_cursor < sorted_relocs.len() {
-            let r = sorted_relocs[rel_cursor];
-            let r_off = r.offset as u64;
-            if r_off < start {
-                rel_cursor += 1;
-                continue;
-            }
-            if r_off < end || (i + 1 == split_offsets.len() && r_off == end) {
-                let mut adj = r;
-                adj.offset = (r_off - start) as u32;
-                atom_relocs.push(adj);
+        while rel_cursor < pool_end && (atom_relocs[rel_cursor].offset as u64) < start {
+            rel_cursor += 1;
+        }
+        let atom_rel_start = rel_cursor;
+        let is_last = i + 1 == split_offsets.len();
+        while rel_cursor < pool_end {
+            let r_off = atom_relocs[rel_cursor].offset as u64;
+            if r_off < end || (is_last && r_off == end) {
+                atom_relocs[rel_cursor].offset = (r_off - start) as u32;
                 rel_cursor += 1;
             } else {
                 break;
             }
         }
+        let atom_rel_len = (rel_cursor - atom_rel_start) as u32;
 
         let atom_idx = atoms.len();
         atoms.push(Atom {
@@ -1380,7 +1952,8 @@ fn split_section_into_atoms(
             align,
             flags: sect.flags,
             is_zerofill: sect.is_zerofill(),
-            relocs: atom_relocs,
+            reloc_start: atom_rel_start as u32,
+            reloc_len: atom_rel_len,
             live: default_live,
             no_dead_strip,
         });
@@ -1512,7 +2085,8 @@ fn run_dead_strip(
     config: &LinkerConfig,
     objects: &[ObjectFile],
     atoms: &mut [Atom],
-    section_atoms: &FxHashMap<(usize, usize), Vec<(u64, usize)>>,
+    atom_relocs: &[Reloc],
+    section_atoms: &[Vec<Vec<(u64, usize)>>],
     globals: &FxHashMap<String, GlobalSymbol>,
     explicit_exports: Option<&FxHashSet<String>>,
 ) {
@@ -1628,7 +2202,9 @@ fn run_dead_strip(
         let sect = &obj.sections[sect_idx];
 
         let mut pending_addend: i64 = 0;
-        for reloc in &atoms[atom_idx].relocs {
+        let r_start = atoms[atom_idx].reloc_start as usize;
+        let r_end = r_start + atoms[atom_idx].reloc_len as usize;
+        for reloc in &atom_relocs[r_start..r_end] {
             if reloc.kind == ARM64_RELOC_ADDEND {
                 pending_addend = reloc.addend_24bit();
                 continue;
@@ -1647,9 +2223,14 @@ fn run_dead_strip(
                             _ => {}
                         }
                     } else if let Some(target_sect) = sym.section_index() {
-                        if let Some(list) = section_atoms.get(&(obj_idx, target_sect)) {
-                            let (target_atom, _) = find_in_atom_list(list, sym.section_offset);
-                            mark_live(target_atom, &mut live, &mut worklist);
+                        if let Some(list) = section_atoms
+                            .get(obj_idx)
+                            .and_then(|s| s.get(target_sect))
+                        {
+                            if !list.is_empty() {
+                                let (target_atom, _) = find_in_atom_list(list, sym.section_offset);
+                                mark_live(target_atom, &mut live, &mut worklist);
+                            }
                         }
                     }
                 }
@@ -1668,9 +2249,14 @@ fn run_dead_strip(
                     target_sect.addr,
                     addend,
                 );
-                if let Some(list) = section_atoms.get(&(obj_idx, target_sect_idx)) {
-                    let (target_atom, _) = find_in_atom_list(list, target_off);
-                    mark_live(target_atom, &mut live, &mut worklist);
+                if let Some(list) = section_atoms
+                    .get(obj_idx)
+                    .and_then(|s| s.get(target_sect_idx))
+                {
+                    if !list.is_empty() {
+                        let (target_atom, _) = find_in_atom_list(list, target_off);
+                        mark_live(target_atom, &mut live, &mut worklist);
+                    }
                 }
             }
         }

@@ -416,35 +416,42 @@ pub struct ExportEntry<'a> {
     pub flags: u64,
 }
 
-struct TrieNode<'a> {
-    terminal: Option<(u64, u64)>,       // (flags, address)
-    children: Vec<(&'a [u8], usize)>,   // (borrowed edge_label, child_node_index)
+struct TrieNode {
+    terminal: Option<(u64, u64)>, // (flags, address)
+    term_payload_size: u8,
+    term_total_size: u8,
+    child_start: u32,
+    child_len: u16,
     offset: usize,
 }
 
-impl<'a> TrieNode<'a> {
+impl TrieNode {
     #[inline]
     fn new() -> Self {
         Self {
             terminal: None,
-            children: Vec::new(),
+            term_payload_size: 0,
+            term_total_size: 1, // uleb128(0) = 1 byte
+            child_start: 0,
+            child_len: 0,
             offset: 0,
         }
     }
 
     #[inline]
-    fn terminal_payload_size(&self) -> usize {
-        match self.terminal {
-            None => 0,
-            Some((flags, addr)) => uleb128_size(flags) + uleb128_size(addr),
-        }
+    fn set_terminal(&mut self, flags: u64, addr: u64) {
+        self.terminal = Some((flags, addr));
+        let payload = uleb128_size(flags) + uleb128_size(addr);
+        self.term_payload_size = payload as u8;
+        self.term_total_size = (uleb128_size(payload as u64) + payload) as u8;
     }
 
     #[inline]
-    fn serialized_size(&self, nodes: &[TrieNode<'a>]) -> usize {
-        let term_payload = self.terminal_payload_size();
-        let mut size = uleb128_size(term_payload as u64) + term_payload + 1; // +1 for child_count
-        for &(edge, child_idx) in &self.children {
+    fn serialized_size<'a>(&self, nodes: &[TrieNode], edges: &[(&'a [u8], usize)]) -> usize {
+        let mut size = self.term_total_size as usize + 1; // +1 for child_count
+        let start = self.child_start as usize;
+        let end = start + self.child_len as usize;
+        for &(edge, child_idx) in &edges[start..end] {
             size += edge.len() + 1; // NUL-terminated edge string
             size += uleb128_size(nodes[child_idx].offset as u64);
         }
@@ -455,7 +462,7 @@ impl<'a> TrieNode<'a> {
 /// Build an `LC_DYLD_EXPORTS_TRIE` ULEB128 prefix-trie blob from exported symbols.
 ///
 /// Uses an O(N) top-down radix-trie builder over the lexicographically sorted slice
-/// (zero linear child scans, zero edge splits, zero per-node sorting).
+/// with a flat edge pool (zero per-node heap allocations, zero linear child scans).
 pub fn build_exports_trie<'a>(exports: &[ExportEntry<'a>]) -> Vec<u8> {
     if exports.is_empty() {
         return Vec::new();
@@ -474,8 +481,10 @@ pub fn build_exports_trie<'a>(exports: &[ExportEntry<'a>]) -> Vec<u8> {
         &sorted_owned
     };
 
-    let mut nodes: Vec<TrieNode<'a>> = Vec::with_capacity(sorted.len() * 2);
-    build_radix_node(&mut nodes, sorted, 0);
+    let mut nodes: Vec<TrieNode> = Vec::with_capacity(sorted.len() * 2);
+    let mut edges: Vec<(&'a [u8], usize)> = Vec::with_capacity(sorted.len() * 2);
+    let mut scratch: Vec<(&'a [u8], usize)> = Vec::with_capacity(256);
+    build_radix_node(&mut nodes, &mut edges, &mut scratch, sorted, 0);
 
     // Iterate offset assignment until fixed point (ULEB128 child offsets converge quickly).
     let final_size = loop {
@@ -486,7 +495,7 @@ pub fn build_exports_trie<'a>(exports: &[ExportEntry<'a>]) -> Vec<u8> {
                 nodes[i].offset = cur_offset;
                 changed = true;
             }
-            cur_offset += nodes[i].serialized_size(&nodes);
+            cur_offset += nodes[i].serialized_size(&nodes, &edges);
         }
         if !changed {
             break cur_offset;
@@ -496,15 +505,16 @@ pub fn build_exports_trie<'a>(exports: &[ExportEntry<'a>]) -> Vec<u8> {
     // Serialize trie
     let mut out = Vec::with_capacity(align_up_usize(final_size, 8));
     for node in &nodes {
-        let term_payload = node.terminal_payload_size();
-        write_uleb128(&mut out, term_payload as u64);
+        write_uleb128(&mut out, node.term_payload_size as u64);
         if let Some((flags, addr)) = node.terminal {
             write_uleb128(&mut out, flags);
             write_uleb128(&mut out, addr);
         }
-        debug_assert!(node.children.len() <= 255);
-        out.push(node.children.len() as u8);
-        for &(edge, child_idx) in &node.children {
+        debug_assert!(node.child_len <= 255);
+        out.push(node.child_len as u8);
+        let start = node.child_start as usize;
+        let end = start + node.child_len as usize;
+        for &(edge, child_idx) in &edges[start..end] {
             out.extend_from_slice(edge);
             out.push(0);
             write_uleb128(&mut out, nodes[child_idx].offset as u64);
@@ -519,7 +529,9 @@ pub fn build_exports_trie<'a>(exports: &[ExportEntry<'a>]) -> Vec<u8> {
 
 /// Top-down O(N) radix-trie construction on a lexicographically sorted `slice` at byte offset `depth`.
 fn build_radix_node<'a>(
-    nodes: &mut Vec<TrieNode<'a>>,
+    nodes: &mut Vec<TrieNode>,
+    edges: &mut Vec<(&'a [u8], usize)>,
+    scratch: &mut Vec<(&'a [u8], usize)>,
     slice: &[ExportEntry<'a>],
     depth: usize,
 ) -> usize {
@@ -529,14 +541,14 @@ fn build_radix_node<'a>(
     let mut i = 0usize;
     // Handle terminal entry (exact match at `depth`).
     while i < slice.len() && slice[i].name.len() == depth {
-        nodes[node_idx].terminal = Some((slice[i].flags, slice[i].address));
+        nodes[node_idx].set_terminal(slice[i].flags, slice[i].address);
         i += 1;
     }
 
     // Partition remaining entries by their next byte at `depth`.
     // Because `slice` is sorted, all entries sharing `first_byte` are contiguous,
     // and their group LCP equals `lcp(first, last)`.
-    let mut children: Vec<(&'a [u8], usize)> = Vec::new();
+    let scratch_base = scratch.len();
     while i < slice.len() {
         let first_bytes = slice[i].name.as_bytes();
         let lead = first_bytes[depth];
@@ -551,12 +563,19 @@ fn build_radix_node<'a>(
             .take_while(|(a, b)| a == b)
             .count();
         let edge = &first_bytes[depth..depth + lcp];
-        let child_idx = build_radix_node(nodes, &slice[i..j], depth + lcp);
-        children.push((edge, child_idx));
+        let child_idx = build_radix_node(nodes, edges, scratch, &slice[i..j], depth + lcp);
+        scratch.push((edge, child_idx));
         i = j;
     }
 
-    nodes[node_idx].children = children;
+    let child_len = scratch.len() - scratch_base;
+    if child_len > 0 {
+        let child_start = edges.len() as u32;
+        edges.extend_from_slice(&scratch[scratch_base..]);
+        scratch.truncate(scratch_base);
+        nodes[node_idx].child_start = child_start;
+        nodes[node_idx].child_len = child_len as u16;
+    }
     node_idx
 }
 

@@ -38,6 +38,17 @@ impl Default for PlatformVersion {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IcfMode {
+    /// Disable Identical Code Folding (default, matching `mold` and `lld`).
+    #[default]
+    None,
+    /// Fold identical functions whose addresses are never taken (`--icf=safe` / `-deduplicate`).
+    Safe,
+    /// Fold all structurally identical functions including address-taken (`--icf=all`).
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputItem {
     /// Object file (`.o`), static archive (`.a`), dylib (`.dylib`), or `.tbd`.
@@ -90,6 +101,7 @@ pub struct LinkerConfig {
     pub search_paths_first: bool,
     pub headerpad_max_install_names: bool,
     pub no_deduplicate: bool,
+    pub icf: IcfMode,
     pub object_path_lto: Option<PathBuf>,
     pub lto_library: Option<PathBuf>,
     pub verbose: bool,
@@ -152,6 +164,7 @@ impl Default for LinkerConfig {
             search_paths_first: true,
             headerpad_max_install_names: false,
             no_deduplicate: false,
+            icf: IcfMode::None,
             object_path_lto: None,
             lto_library: None,
             verbose: false,
@@ -376,7 +389,18 @@ impl LinkerConfig {
                 }
                 "-search_paths_first" => cfg.search_paths_first = true,
                 "-headerpad_max_install_names" => cfg.headerpad_max_install_names = true,
-                "-no_deduplicate" => cfg.no_deduplicate = true,
+                "-no_deduplicate" => {
+                    cfg.no_deduplicate = true;
+                    cfg.icf = IcfMode::None;
+                }
+                "-deduplicate" => {
+                    cfg.no_deduplicate = false;
+                    cfg.icf = IcfMode::Safe;
+                }
+                "--icf" | "-icf" => {
+                    let val = next_arg(args, &mut i, arg)?;
+                    cfg.icf = parse_icf_mode(val)?;
+                }
                 "-object_path_lto" => {
                     cfg.object_path_lto =
                         Some(PathBuf::from(next_arg(args, &mut i, "-object_path_lto")?));
@@ -511,6 +535,11 @@ impl LinkerConfig {
                         cfg.platform_version.min_os = parse_version(ver)?;
                     } else if let Some(val) = arg.strip_prefix("--threads=") {
                         cfg.threads = Some(parse_threads(val)?);
+                    } else if let Some(val) = arg
+                        .strip_prefix("--icf=")
+                        .or_else(|| arg.strip_prefix("-icf="))
+                    {
+                        cfg.icf = parse_icf_mode(val)?;
                     } else if let Some(dir) = arg.strip_prefix("--sysroot=") {
                         cfg.driver_mode = true;
                         cfg.syslibroot = Some(PathBuf::from(dir));
@@ -856,6 +885,18 @@ fn parse_threads(s: &str) -> Result<usize> {
         ));
     }
     Ok(n)
+}
+
+fn parse_icf_mode(s: &str) -> Result<IcfMode> {
+    match s {
+        "none" => Ok(IcfMode::None),
+        "safe" => Ok(IcfMode::Safe),
+        "all" => Ok(IcfMode::All),
+        other => Err(LinkerError::Cli(format!(
+            "invalid --icf value '{}' (expected none, safe, or all)",
+            other
+        ))),
+    }
 }
 
 pub fn parse_version(s: &str) -> Result<u32> {

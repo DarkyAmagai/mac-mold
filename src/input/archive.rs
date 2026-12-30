@@ -328,7 +328,8 @@ impl Archive {
         self.parse_all_objects_with_threads(crate::input::env_thread_cap())
     }
 
-    /// Parse all Mach-O object members in this archive with an explicit thread cap.
+    /// Parse all Mach-O object members in this archive with an explicit thread cap,
+    /// using LPT (Longest Processing Time first) work-stealing sorted by descending member size.
     pub fn parse_all_objects_with_threads(&self, max_threads: usize) -> Result<Vec<ObjectFile>> {
         let n = self.members.len();
         let threads = max_threads.max(1).min(n);
@@ -341,6 +342,9 @@ impl Archive {
                 .collect();
         }
 
+        let weights: Vec<u64> = self.members.iter().map(|m| m.range.len() as u64).collect();
+        let order = crate::input::lpt_order(&weights);
+        let order_ref = &order;
         let next = AtomicUsize::new(0);
         let members = &self.members;
         let path = &self.path;
@@ -354,10 +358,11 @@ impl Archive {
                 handles.push(scope.spawn(|| {
                     let mut local = Vec::new();
                     loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n {
+                        let slot = next.fetch_add(1, Ordering::Relaxed);
+                        if slot >= n {
                             break;
                         }
+                        let idx = order_ref[slot];
                         let obj = members[idx].parse_object_with_archive_mtime(path, archive_mtime)?;
                         local.push((idx, obj));
                     }

@@ -4,6 +4,7 @@ pub mod arm64;
 pub mod codesign;
 pub mod fixups;
 pub mod layout;
+pub mod opt;
 pub mod resolve;
 pub mod sha256;
 pub mod unwind;

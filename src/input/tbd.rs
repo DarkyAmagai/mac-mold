@@ -7,7 +7,6 @@
 //! Optimized for single-pass O(N) streaming over flow arrays with zero-copy
 //! document slicing and early skipping of non-arm64 target blocks.
 
-use std::cmp::Ordering as CmpOrdering;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,21 +18,117 @@ use crate::hash::{FxBuildHasher, FxHashSet, FxHasher};
 use crate::input::InputBytes;
 use crate::macho::{encode_version, read_u32_le, read_u64_le, write_u32_le, write_u64_le};
 
-const TBD_CACHE_MAGIC: &[u8; 8] = b"MMTBDC02";
+const TBD_CACHE_MAGIC: &[u8; 8] = b"MMTBDC04";
 const TBD_CACHE_DIR: &str = "/tmp/mac-mold-tbd-cache";
+const BLOOM_BLOCK_BYTES: usize = 64; // 512 bits = 1 L1 cache line
 
-/// A sorted table of UTF-8 symbols stored contiguously inside an `mmap`-backed
-/// `.tbdcache` v2 file (`MMTBDC02`), enabling O(log N) zero-allocation lookups.
+/// Fast deterministic 64-bit hash with SplitMix64 finalizer for CHD Minimal Perfect Hashing.
+#[inline]
+fn mph_hash64(bytes: &[u8], seed: u64) -> u64 {
+    let mut h = seed
+        ^ 0x9e37_79b9_7f4a_7c15u64
+        ^ (bytes.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h ^= w;
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+        i += 8;
+    }
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 1;
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Map `(hash, displacement)` to `[0, count)` using Lemire's division-free fast range reduction.
+#[inline]
+fn mph_slot(h: u64, disp: u32, count: usize) -> usize {
+    let mut x = h ^ (disp as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    (((x >> 32) * (count as u64)) >> 32) as usize
+}
+
+/// Derive 4 bit indices in `[0, 512)` (within a single 64-byte cache line) from a single 64-bit hash.
+#[inline]
+fn bloom_block_and_bits(h: u64, num_blocks: usize) -> (usize, [usize; 4]) {
+    let block = (((h >> 32) * (num_blocks as u64)) >> 32) as usize;
+    let h2 = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (h >> 29);
+    let bits = [
+        (h & 511) as usize,
+        ((h >> 9) & 511) as usize,
+        ((h >> 18) & 511) as usize,
+        (h2 & 511) as usize,
+    ];
+    (block, bits)
+}
+
+/// A 64-byte cache-line-aligned Split-Block Bloom Filter + CHD (Compress, Hash, and Displace)
+/// Minimal Perfect Hash table of UTF-8 symbols stored contiguously inside an `mmap`-backed
+/// `.tbdcache` v4 file (`MMTBDC04`).
+///
+/// Negative queries (~80-95% of lookups across non-matching dylibs) are rejected in 1 L1 cache line
+/// without touching the MPH displacement table or UTF-8 symbol blob.
 #[derive(Debug, Clone, Copy)]
-struct SortedSymbolTable {
+struct MphSymbolTable {
     count: usize,
+    seed: u64,
+    num_buckets: usize,
+    bloom_blocks: usize,
+    bloom_off: usize,
+    disp_off: usize,
     offsets_off: usize,
     blob_off: usize,
     blob_len: usize,
 }
 
-impl SortedSymbolTable {
-    fn validate(buf: &[u8], count: usize, offsets_off: usize) -> Option<Self> {
+impl MphSymbolTable {
+    fn validate(buf: &[u8], count: usize, table_off: usize) -> Option<Self> {
+        let seed = read_u64_le(buf, table_off)?;
+        let num_buckets = read_u32_le(buf, table_off.checked_add(8)?)? as usize;
+        let bloom_blocks = read_u32_le(buf, table_off.checked_add(12)?)? as usize;
+        let bloom_off = read_u32_le(buf, table_off.checked_add(16)?)? as usize;
+        let disp_off = read_u32_le(buf, table_off.checked_add(20)?)? as usize;
+
+        if count == 0 {
+            if num_buckets != 0 || bloom_blocks != 0 {
+                return None;
+            }
+        } else if num_buckets == 0 || !num_buckets.is_power_of_two() || bloom_blocks == 0 {
+            return None;
+        }
+
+        let bloom_bytes = bloom_blocks.checked_mul(BLOOM_BLOCK_BYTES)?;
+        if bloom_blocks > 0 && bloom_off % BLOOM_BLOCK_BYTES != 0 {
+            return None;
+        }
+        let bloom_end = bloom_off.checked_add(bloom_bytes)?;
+        if bloom_end > buf.len() {
+            return None;
+        }
+
+        if disp_off < table_off.checked_add(24)? || (bloom_blocks > 0 && disp_off < bloom_end) {
+            return None;
+        }
+        let disp_bytes = num_buckets.checked_mul(4)?;
+        let offsets_off = disp_off.checked_add(disp_bytes)?;
         let offsets_bytes = count.checked_add(1)?.checked_mul(4)?;
         let blob_off = offsets_off.checked_add(offsets_bytes)?;
         if blob_off > buf.len() {
@@ -50,10 +145,28 @@ impl SortedSymbolTable {
         }
         Some(Self {
             count,
+            seed,
+            num_buckets,
+            bloom_blocks,
+            bloom_off,
+            disp_off,
             offsets_off,
             blob_off,
             blob_len,
         })
+    }
+
+    #[inline]
+    fn bloom_may_contain(&self, buf: &[u8], h: u64) -> bool {
+        let (block, bits) = bloom_block_and_bits(h, self.bloom_blocks);
+        let block_off = self.bloom_off + block * BLOOM_BLOCK_BYTES;
+        for &b in &bits {
+            let word = read_u64_le(buf, block_off + (b >> 6) * 8).unwrap_or(0);
+            if (word & (1u64 << (b & 63))) == 0 {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -73,28 +186,34 @@ impl SortedSymbolTable {
             return false;
         }
         let target_bytes = target.as_bytes();
-        let mut lo = 0usize;
-        let mut hi = self.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match self.get_bytes(buf, mid).cmp(target_bytes) {
-                CmpOrdering::Equal => return true,
-                CmpOrdering::Less => lo = mid + 1,
-                CmpOrdering::Greater => hi = mid,
-            }
+        let h = mph_hash64(target_bytes, self.seed);
+        // Fast reject negative queries in 1 L1 cache line (64-byte split-block Bloom filter).
+        if !self.bloom_may_contain(buf, h) {
+            return false;
         }
-        false
+        let bucket = (h as usize) & (self.num_buckets - 1);
+        let d = read_u32_le(buf, self.disp_off + bucket * 4).unwrap_or(0) as i32;
+        if d == 0 {
+            return false;
+        }
+        let slot = if d < 0 {
+            (-(d as i64) - 1) as usize
+        } else {
+            mph_slot(h, d as u32, self.count)
+        };
+        slot < self.count && self.get_bytes(buf, slot) == target_bytes
     }
 }
 
-/// Zero-copy, `mmap`-backed index of sorted symbols from a `.tbdcache` v2 file.
-/// Eliminates ~15,000+ `String` allocations and `FxHashSet` insertions per `.tbd` on cache hit!
+/// Zero-copy, `mmap`-backed CHD Minimal Perfect Hash index of symbols from a `.tbdcache` v3 file.
+/// Eliminates ~15,000+ `String` allocations and `FxHashSet` insertions per `.tbd` on cache hit
+/// while answering membership queries in O(1) single-probe time!
 #[derive(Debug, Clone)]
 pub struct TbdCacheIndex {
     backing: InputBytes,
-    symbols: SortedSymbolTable,
-    weak_symbols: SortedSymbolTable,
-    tlv_symbols: SortedSymbolTable,
+    symbols: MphSymbolTable,
+    weak_symbols: MphSymbolTable,
+    tlv_symbols: MphSymbolTable,
 }
 
 impl TbdCacheIndex {
@@ -710,7 +829,7 @@ impl SymbolSink for SubDocAcc {
 }
 
 /// Parse inline re-exported sub-documents in parallel using `std::thread::scope`
-/// with `AtomicUsize` work-stealing, then merge into `lib`.
+/// with LPT (Longest Processing Time first) work-stealing, then merge into `lib`.
 fn parse_subdocs_parallel(docs: &[&str], lib: &mut TbdLibrary) {
     let max_threads = crate::input::env_thread_cap()
         .min(docs.len())
@@ -721,6 +840,9 @@ fn parse_subdocs_parallel(docs: &[&str], lib: &mut TbdLibrary) {
         }
         return;
     }
+    let weights: Vec<u64> = docs.iter().map(|d| d.len() as u64).collect();
+    let order = crate::input::lpt_order(&weights);
+    let order_ref = &order;
     let next = AtomicUsize::new(0);
     let mut partials: Vec<SubDocAcc> = Vec::with_capacity(max_threads);
 
@@ -730,11 +852,11 @@ fn parse_subdocs_parallel(docs: &[&str], lib: &mut TbdLibrary) {
             handles.push(scope.spawn(|| {
                 let mut acc = SubDocAcc::default();
                 loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= docs.len() {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    if slot >= docs.len() {
                         break;
                     }
-                    parse_subdoc_into(docs[idx], &mut acc);
+                    parse_subdoc_into(docs[order_ref[slot]], &mut acc);
                 }
                 acc
             }));
@@ -1592,9 +1714,9 @@ fn deserialize_tbd_cache(
     };
     let reexported_libraries = read_cache_vec(buf, &mut pos)?;
 
-    let symbols = SortedSymbolTable::validate(buf, sym_count, sym_offsets_off)?;
-    let weak_symbols = SortedSymbolTable::validate(buf, weak_count, weak_offsets_off)?;
-    let tlv_symbols = SortedSymbolTable::validate(buf, tlv_count, tlv_offsets_off)?;
+    let symbols = MphSymbolTable::validate(buf, sym_count, sym_offsets_off)?;
+    let weak_symbols = MphSymbolTable::validate(buf, weak_count, weak_offsets_off)?;
+    let tlv_symbols = MphSymbolTable::validate(buf, tlv_count, tlv_offsets_off)?;
 
     let cache_index = TbdCacheIndex {
         backing,
@@ -1621,22 +1743,158 @@ fn deserialize_tbd_cache(
     })
 }
 
-fn write_sorted_table(out: &mut Vec<u8>, set: &FxHashSet<String>) -> (u32, u32) {
-    let mut sorted: Vec<&str> = set.iter().map(|s| s.as_str()).collect();
-    sorted.sort_unstable();
-    let count = sorted.len() as u32;
-    let offsets_off = out.len() as u32;
+/// Construct and serialize a 64-byte cache-line-aligned Split-Block Bloom Filter
+/// followed by a CHD Minimal Perfect Hash table for `set` (100% deterministic).
+/// Returns `None` if no valid displacement assignment is found within the seed budget.
+fn write_mph_table(out: &mut Vec<u8>, set: &FxHashSet<String>) -> Option<(u32, u32)> {
+    let count = set.len();
+    let table_off = out.len() as u32;
+    if count == 0 {
+        let disp_off = (out.len() + 24) as u32;
+        write_u64_le(out, 0); // seed
+        write_u32_le(out, 0); // num_buckets
+        write_u32_le(out, 0); // bloom_blocks
+        write_u32_le(out, 0); // bloom_off
+        write_u32_le(out, disp_off); // disp_off
+        write_u32_le(out, 0); // offsets[0]
+        return Some((0, table_off));
+    }
+    if count > (i32::MAX as usize) - 1 {
+        return None;
+    }
+
+    let num_buckets = (count / 2).next_power_of_two().max(1);
+    let bucket_mask = num_buckets - 1;
+    // Sort keys so CHD placement & Bloom filter bytes are 100% deterministic regardless of HashSet order.
+    let mut keys: Vec<&str> = set.iter().map(|s| s.as_str()).collect();
+    keys.sort_unstable();
+
+    let mut chosen_seed = 0u64;
+    let mut final_displacements: Vec<i32> = Vec::new();
+    let mut final_slots: Vec<&str> = Vec::new();
+
+    for seed in 0u64..128 {
+        let mut buckets: Vec<Vec<(&str, u64)>> = vec![Vec::new(); num_buckets];
+        for &k in &keys {
+            let h = mph_hash64(k.as_bytes(), seed);
+            buckets[(h as usize) & bucket_mask].push((k, h));
+        }
+
+        let mut non_empty: Vec<usize> = (0..num_buckets)
+            .filter(|&b| !buckets[b].is_empty())
+            .collect();
+        non_empty.sort_unstable_by(|&a, &b| buckets[b].len().cmp(&buckets[a].len()));
+
+        let mut occupied = vec![false; count];
+        let mut slots: Vec<&str> = vec![""; count];
+        let mut displacements = vec![0i32; num_buckets];
+        let mut scratch: Vec<usize> = Vec::with_capacity(16);
+        let mut ok = true;
+        let mut next_free = 0usize;
+
+        for &b in &non_empty {
+            let items = &buckets[b];
+            if items.len() == 1 {
+                while next_free < count && occupied[next_free] {
+                    next_free += 1;
+                }
+                if next_free >= count {
+                    ok = false;
+                    break;
+                }
+                occupied[next_free] = true;
+                slots[next_free] = items[0].0;
+                displacements[b] = -((next_free as i32) + 1);
+                next_free += 1;
+            } else {
+                let mut placed = false;
+                for disp in 1u32..=200_000 {
+                    scratch.clear();
+                    let mut collision = false;
+                    for &(_, h) in items {
+                        let s = mph_slot(h, disp, count);
+                        if occupied[s] || scratch.contains(&s) {
+                            collision = true;
+                            break;
+                        }
+                        scratch.push(s);
+                    }
+                    if !collision {
+                        for (idx, &(k, _)) in items.iter().enumerate() {
+                            let s = scratch[idx];
+                            occupied[s] = true;
+                            slots[s] = k;
+                        }
+                        displacements[b] = disp as i32;
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        if ok {
+            chosen_seed = seed;
+            final_displacements = displacements;
+            final_slots = slots;
+            break;
+        }
+    }
+
+    if final_slots.len() != count {
+        return None;
+    }
+
+    // Build ~10 bits/symbol Split-Block Bloom Filter (each block = 64 bytes = 512 bits = 1 cache line).
+    let bloom_blocks = ((count * 10) + 511) / 512;
+    let bloom_blocks = bloom_blocks.max(1);
+    let mut bloom_words = vec![0u64; bloom_blocks * 8];
+    for &k in &keys {
+        let h = mph_hash64(k.as_bytes(), chosen_seed);
+        let (block, bits) = bloom_block_and_bits(h, bloom_blocks);
+        let word_base = block * 8;
+        for &b in &bits {
+            bloom_words[word_base + (b >> 6)] |= 1u64 << (b & 63);
+        }
+    }
+
+    // Reserve 24-byte MphSymbolTable header, then pad to 64-byte alignment for Bloom blocks.
+    let hdr_start = out.len();
+    out.resize(hdr_start + 24, 0);
+    while out.len() % BLOOM_BLOCK_BYTES != 0 {
+        out.push(0);
+    }
+    let bloom_off = out.len() as u32;
+    for w in &bloom_words {
+        write_u64_le(out, *w);
+    }
+    let disp_off = out.len() as u32;
+
+    // Patch 24-byte header: seed, num_buckets, bloom_blocks, bloom_off, disp_off.
+    out[hdr_start..hdr_start + 8].copy_from_slice(&chosen_seed.to_le_bytes());
+    out[hdr_start + 8..hdr_start + 12].copy_from_slice(&(num_buckets as u32).to_le_bytes());
+    out[hdr_start + 12..hdr_start + 16].copy_from_slice(&(bloom_blocks as u32).to_le_bytes());
+    out[hdr_start + 16..hdr_start + 20].copy_from_slice(&bloom_off.to_le_bytes());
+    out[hdr_start + 20..hdr_start + 24].copy_from_slice(&disp_off.to_le_bytes());
+
+    for d in &final_displacements {
+        write_u32_le(out, *d as u32);
+    }
 
     let mut cur_off = 0u32;
     write_u32_le(out, 0);
-    for s in &sorted {
-        cur_off = cur_off.saturating_add(s.len() as u32);
+    for s in &final_slots {
+        cur_off = cur_off.checked_add(s.len() as u32)?;
         write_u32_le(out, cur_off);
     }
-    for s in &sorted {
+    for s in &final_slots {
         out.extend_from_slice(s.as_bytes());
     }
-    (count, offsets_off)
+    Some((count as u32, table_off))
 }
 
 fn serialize_tbd_cache(
@@ -1644,7 +1902,7 @@ fn serialize_tbd_cache(
     mtime_secs: u64,
     mtime_nanos: u32,
     file_size: u64,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let est_bytes = 96 + lib.symbols.len() * 24 + lib.reexported_libraries.len() * 32;
     let mut out = Vec::with_capacity(est_bytes);
 
@@ -1669,9 +1927,9 @@ fn serialize_tbd_cache(
     }
     write_cache_vec(&mut out, &lib.reexported_libraries);
 
-    let (sym_count, sym_off) = write_sorted_table(&mut out, &lib.symbols);
-    let (weak_count, weak_off) = write_sorted_table(&mut out, &lib.weak_symbols);
-    let (tlv_count, tlv_off) = write_sorted_table(&mut out, &lib.tlv_symbols);
+    let (sym_count, sym_off) = write_mph_table(&mut out, &lib.symbols)?;
+    let (weak_count, weak_off) = write_mph_table(&mut out, &lib.weak_symbols)?;
+    let (tlv_count, tlv_off) = write_mph_table(&mut out, &lib.tlv_symbols)?;
 
     out[40..44].copy_from_slice(&sym_count.to_le_bytes());
     out[44..48].copy_from_slice(&weak_count.to_le_bytes());
@@ -1679,7 +1937,7 @@ fn serialize_tbd_cache(
     out[52..56].copy_from_slice(&sym_off.to_le_bytes());
     out[56..60].copy_from_slice(&weak_off.to_le_bytes());
     out[60..64].copy_from_slice(&tlv_off.to_le_bytes());
-    out
+    Some(out)
 }
 
 fn try_write_tbd_cache(
@@ -1689,10 +1947,12 @@ fn try_write_tbd_cache(
     mtime_nanos: u32,
     file_size: u64,
 ) -> std::io::Result<()> {
+    let Some(bytes) = serialize_tbd_cache(lib, mtime_secs, mtime_nanos, file_size) else {
+        return Ok(());
+    };
     if let Some(parent) = cache_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = serialize_tbd_cache(lib, mtime_secs, mtime_nanos, file_size);
     let pid = std::process::id();
     let tid_hash = {
         let mut h = FxHasher::default();
@@ -1867,7 +2127,8 @@ reexports:\r
         )
         .unwrap();
 
-        let bytes = serialize_tbd_cache(&fresh, 12345, 67890, 9999);
+        let bytes = serialize_tbd_cache(&fresh, 12345, 67890, 9999)
+            .expect("MPH cache serialization");
         let decoded = deserialize_tbd_cache(
             InputBytes::from(bytes.clone()),
             &tbd_path,
@@ -1925,6 +2186,108 @@ reexports:\r
             12345,
             67890,
             9999
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn tbd_bloom_mph_v4_accuracy_determinism_and_corruption() {
+        let Some(sdk) = resolve_syslibroot() else {
+            return;
+        };
+        let tbd_path = sdk.join("usr/lib/libSystem.tbd");
+        let fresh = TbdLibrary::parse(
+            &std::fs::read_to_string(&tbd_path).unwrap(),
+            &tbd_path,
+        )
+        .unwrap();
+
+        let bytes1 = serialize_tbd_cache(&fresh, 111, 222, 333).expect("serialize 1");
+        let bytes2 = serialize_tbd_cache(&fresh, 111, 222, 333).expect("serialize 2");
+        assert_eq!(&bytes1[0..8], b"MMTBDC04");
+        // 100% byte-for-byte deterministic serialization
+        assert_eq!(bytes1, bytes2);
+
+        let decoded = deserialize_tbd_cache(
+            InputBytes::from(bytes1.clone()),
+            &tbd_path,
+            111,
+            222,
+            333,
+        )
+        .expect("valid MMTBDC04");
+        let idx = decoded.cache_index.as_ref().unwrap();
+
+        // 1. Zero false negatives: every single symbol in `fresh` MUST be found!
+        for sym in &fresh.symbols {
+            assert!(
+                idx.has_symbol(sym),
+                "Bloom+MPH false negative on symbol '{}'",
+                sym
+            );
+        }
+
+        // 2. Negative queries: 1,000 non-existent symbols all return false, and Bloom
+        //    rejects >95% of them in a single 64-byte L1 cache line!
+        let mut bloom_rejected = 0usize;
+        for i in 0..1000 {
+            let fake = format!("_nonexistent_bloom_probe_sym_{}", i);
+            assert!(!idx.has_symbol(&fake));
+            let h = mph_hash64(fake.as_bytes(), idx.symbols.seed);
+            if !idx.symbols.bloom_may_contain(&idx.backing, h) {
+                bloom_rejected += 1;
+            }
+        }
+        assert!(
+            bloom_rejected >= 950,
+            "expected >=95% Bloom rejection on 1000 negative queries, got {}/1000",
+            bloom_rejected
+        );
+
+        // 3. Legacy MMTBDC03 / MMTBDC02 magic rejected cleanly
+        let mut legacy_v3 = bytes1.clone();
+        legacy_v3[0..8].copy_from_slice(b"MMTBDC03");
+        assert!(deserialize_tbd_cache(
+            InputBytes::from(legacy_v3),
+            &tbd_path,
+            111,
+            222,
+            333
+        )
+        .is_none());
+
+        // 4. Corrupt Bloom header (unaligned bloom_off, huge bloom_blocks, zero bloom_blocks)
+        let sym_off = read_u32_le(&bytes1, 52).unwrap() as usize;
+        let mut bad_unaligned = bytes1.clone();
+        bad_unaligned[sym_off + 16..sym_off + 20].copy_from_slice(&13u32.to_le_bytes());
+        assert!(deserialize_tbd_cache(
+            InputBytes::from(bad_unaligned),
+            &tbd_path,
+            111,
+            222,
+            333
+        )
+        .is_none());
+
+        let mut bad_huge = bytes1.clone();
+        bad_huge[sym_off + 12..sym_off + 16].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+        assert!(deserialize_tbd_cache(
+            InputBytes::from(bad_huge),
+            &tbd_path,
+            111,
+            222,
+            333
+        )
+        .is_none());
+
+        let mut bad_zero = bytes1.clone();
+        bad_zero[sym_off + 12..sym_off + 16].copy_from_slice(&0u32.to_le_bytes());
+        assert!(deserialize_tbd_cache(
+            InputBytes::from(bad_zero),
+            &tbd_path,
+            111,
+            222,
+            333
         )
         .is_none());
     }

@@ -526,8 +526,8 @@ fn parse_section(
 
     Ok(InputSection {
         index,
-        segname: raw.segname_str().to_string(),
-        sectname: raw.sectname_str().to_string(),
+        segname: segname.to_string(),
+        sectname: sectname.to_string(),
         addr: raw.addr,
         size: raw.size,
         align: raw.align,
@@ -606,7 +606,9 @@ fn parse_symbols(
     }
 
     for sect in sections.iter_mut() {
-        sect.symbol_offsets.sort_unstable();
+        if !sect.symbol_offsets.windows(2).all(|w| w[0] <= w[1]) {
+            sect.symbol_offsets.sort_unstable();
+        }
     }
 
     Ok(symbols)

@@ -46,7 +46,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo "Building mac-mold (release, CARGO_BUILD_JOBS=2)..."
-CARGO_BUILD_JOBS=2 cargo build --release
+if [[ "$(uname -m)" == "arm64" ]]; then
+    BUILD_RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=native"
+    CARGO_BUILD_JOBS=2 RUSTFLAGS="$BUILD_RUSTFLAGS" cargo build --release
+else
+    CARGO_BUILD_JOBS=2 cargo build --release
+fi
 
 BIN_DIR="$PREFIX/bin"
 DEST="$BIN_DIR/mac-mold"
